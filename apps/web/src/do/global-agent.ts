@@ -17,6 +17,7 @@ import type {
 } from "@h8s/protocol";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { AgentLog, messageInstructions } from "../agent/events";
+import { webSearchTool } from "../agent/web-search";
 import { codeEvalTool } from "../agent/code-eval";
 import { delegateTool } from "../agent/delegate";
 import { regionalAgent } from "../agent/regional";
@@ -444,8 +445,9 @@ export class GlobalAgentDO extends DurableObject<Env> {
     ];
 
     const messaging = this.events.tools();
-    const setup = applicationTools(this.db, this.events, this.env.CONNECTIONS, (at) => this.scheduleWake(at),
+    const setup: ToolRegistration[] = applicationTools(this.db, this.events, this.env.CONNECTIONS, (at) => this.scheduleWake(at),
       (request, actor) => this.deployService(request, actor));
+    if (this.env.OPENAI_API_KEY) setup.push(webSearchTool(this.env));
     const readOnly = new Set(["code_eval", "list_apps", "list_regions", "list_skills", "load_skill", "get_region_snapshot"]);
     const shared = [...messaging, ...tools.filter((tool) => readOnly.has(tool.name))];
     const delegate = delegateTool(this.db, () => this.getRuntime(),

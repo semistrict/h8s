@@ -1,6 +1,7 @@
 import { RpcTarget, type WorkerEntrypoint } from "cloudflare:workers";
 import type { Context } from "@earendil-works/chord/context";
 import { defineTool, type ToolExecutionApi } from "@earendil-works/pi-durable";
+import { activityRequest } from "../connections/worker-activity";
 import { toolFailed, type ToolSummary } from "./tool-status";
 import { z } from "zod";
 
@@ -22,10 +23,11 @@ class Integrations extends RpcTarget {
     this.#context = context;
   }
 
-  async #call(name: string, args: Record<string, string> = {}) {
+  async #call(name: string, args: Record<string, string | number> = {}) {
     if (this.#calls.length >= 8) throw new Error("Integration call limit exceeded");
     const call: ToolSummary = { name, status: "interrupted" };
-    if (args.provider) call.provider = args.provider;
+    if (typeof args.provider === "string") call.provider = args.provider;
+    if (name === "get_cloudflare_activity" || name === "list_cloudflare_workers") call.provider = "cloudflare";
     this.#calls.push(call);
     const started = Date.now();
     try {
@@ -51,6 +53,9 @@ class Integrations extends RpcTarget {
     if (accountId !== undefined) args.accountId = z.string().max(32).parse(accountId);
     return this.#call("list_cloudflare_workers", args);
   }
+  workerActivity(input: unknown) {
+    return this.#call("get_cloudflare_activity", activityRequest.parse(input));
+  }
   inspectRepository(repository: string) {
     return this.#call("inspect_selected_repository", { repository: z.string().max(512).parse(repository) });
   }
@@ -73,7 +78,8 @@ export default class extends WorkerEntrypoint {
     const env = {
       github: { listRepositories: () => api.listRepositories(), inspectRepository: repo => api.inspectRepository(repo) },
       google: { listProjects: () => api.listProjects() },
-      cloudflare: { listAccounts: () => api.listAccounts(), listWorkers: (query, accountId) => api.listWorkers(query, accountId) },
+      cloudflare: { listAccounts: () => api.listAccounts(), listWorkers: (query, accountId) => api.listWorkers(query, accountId),
+        activity: input => api.workerActivity(input) },
       h8s: { getApp: () => api.getApp(), listApps: () => api.listApps(), listRegions: () => api.listRegions() },
     };
     const logs = [];
@@ -105,6 +111,7 @@ export function codeEvalTool(loader: WorkerLoader) {
       "Await up to eight read-only calls using the current app's integrations. Inventory returns {items:[{id,name}],truncated} or {error}.",
       "env.github.listRepositories(), env.github.inspectRepository('semistrict/repo'), env.google.listProjects(), env.cloudflare.listAccounts(),",
       "env.cloudflare.listWorkers(query?, accountId?) returns {items:[{name,modified,domains:[{hostname,environment}]}],truncated,warning?} or {error}.",
+      "env.cloudflare.activity({view, minutes?, accountId?}) for the connected site. view is logs, errors, metrics or deployments.",
       "env.h8s.getApp(), env.h8s.listApps(), env.h8s.listRegions(). No raw network, packages, filesystem or secrets. Keep output under 16 KiB.",
     ].join(" "),
     parameters: {

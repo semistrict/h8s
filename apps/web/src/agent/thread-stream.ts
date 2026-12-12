@@ -15,6 +15,7 @@ function visibleText(message: Message) {
 }
 
 const activityLabels: Record<string, string> = {
+  web_search: "Searching the web", get_cloudflare_activity: "Checking Worker activity",
   list_cloudflare_workers: "Finding Cloudflare Workers", list_cloud_targets: "Reading cloud inventory", list_repositories: "Reading GitHub repositories",
   code_eval: "Running JavaScript",
   rename_app: "Renaming app", inspect_repository: "Inspecting GitHub repository", configure_app: "Saving app settings", connect_site: "Checking website", get_app: "Checking app settings",
