@@ -1,3 +1,4 @@
+import { Connections } from "@/connections/dialog";
 import { Button } from "@base-ui/react/button";
 import { Dialog } from "@base-ui/react/dialog";
 import { Input } from "@base-ui/react/input";
@@ -79,6 +80,7 @@ function Chat() {
           {apps.error ? apps.error.message : apps.isPending ? "Loading…" : filter ? "No matching apps" : "No apps yet"}
         </p>}
       </nav>
+      {session?.bouncerEnabled && <Connections />}
       {session?.user && <div className="mt-2 flex items-center gap-3 border-t border-white/8 px-2 pt-4 pb-1 text-sm">
         <span className="grid size-8 shrink-0 place-items-center rounded-full bg-orange-200 text-sm font-semibold text-orange-950">
           {session.user.name.slice(0, 1).toUpperCase()}

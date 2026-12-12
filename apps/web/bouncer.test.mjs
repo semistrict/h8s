@@ -24,6 +24,9 @@ test("chat links return through Bouncer and login errors stop redirecting", asyn
 
 test("anonymous machine and server function requests cannot reach the control plane", async () => {
   for (const [path, method] of [
+    ["/api/connections", "GET"],
+    ["/api/connections/google/callback", "GET"],
+    ["/api/connections/cloudflare/start", "POST"],
     ["/api/threads", "GET"],
     ["/api/threads", "POST"],
     ["/api/bridge/overview", "GET"],

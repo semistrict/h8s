@@ -1,3 +1,5 @@
+import { handleConnections } from "./server/connections";
+export { ConnectionsDO } from "./do/connections";
 import { handleThreads } from "./server/threads";
 import type { DeployRequest, NodeEvent, RegionRegistration } from "@h8s/protocol";
 import { NodeEventSchema } from "@h8s/protocol";
@@ -19,6 +21,7 @@ export default {
 
 async function routeRequest(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
+  if (url.pathname === "/api/connections" || url.pathname.startsWith("/api/connections/")) return handleConnections(request, env);
   if (url.pathname === "/api/threads") return handleThreads(request, env);
 
   // Outbound WebSocket upgrade from `h8s-node` daemons across AWS/GCP/bare-metal.

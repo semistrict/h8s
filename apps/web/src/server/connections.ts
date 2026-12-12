@@ -1,0 +1,30 @@
+import type { Env } from "../env";
+import { getAuthUser } from "../lib/bouncer";
+import { providers } from "../connections/oauth";
+
+export async function handleConnections(request: Request, env: Env) {
+  const url = new URL(request.url);
+  const { user } = await getAuthUser(request, env);
+  const headers = { "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer" };
+  const fail = (status: number) => new Response(null, { status, headers });
+  const redirect = (location: string) => new Response(null, { status: 303, headers: { ...headers, Location: location } });
+  if (!user || user.provider !== "bouncer" || url.origin !== "https://h8s.semistrict.com") return fail(403);
+  const connections = env.CONNECTIONS.getByName(user.sub);
+  if (url.pathname === "/api/connections" && request.method === "GET") {
+    return Response.json(await connections.status(), { headers });
+  }
+  const match = /^\/api\/connections\/([^/]+)\/(start|callback|disconnect|list)$/.exec(url.pathname);
+  const provider = providers.find(p => p === match?.[1]);
+  if (!match || !provider) return fail(404);
+  if (match[2] === "callback") {
+    if (request.method !== "GET") return fail(405);
+    const ok = await connections.complete(provider, url.searchParams.get("state") ?? "", url.searchParams.get("code") ?? "");
+    return redirect("/?connection=" + (ok ? provider : "failed"));
+  }
+  if (request.method !== "POST") return fail(405);
+  if (request.headers.get("origin") !== url.origin) return fail(403);
+  if (match[2] === "start") return redirect(await connections.start(provider));
+  if (match[2] === "list") return Response.json(await connections.list(provider), { headers });
+  await connections.disconnect(provider);
+  return redirect("/?connection=removed");
+}

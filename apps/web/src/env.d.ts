@@ -1,3 +1,4 @@
+import type { ConnectionsDO } from "./do/connections";
 import type { GlobalAgentDO } from "./do/global-agent";
 import type { RegionAgentDO } from "./do/region-agent";
 
@@ -9,6 +10,8 @@ declare module "*.sql" {
 export interface Env {
   AI?: Ai;
   SKILL_GIT?: Artifacts;
+  CONNECTIONS: DurableObjectNamespace<ConnectionsDO>;
+  GOOGLE_CLIENT_SECRET?: string;
   GLOBAL_AGENT: DurableObjectNamespace<GlobalAgentDO>;
   REGION_AGENT: DurableObjectNamespace<RegionAgentDO>;
   H8S_LLM_PROVIDER?: string;
@@ -29,6 +32,8 @@ declare global {
     interface Env {
       AI?: Ai;
       SKILL_GIT?: Artifacts;
+      CONNECTIONS: DurableObjectNamespace<ConnectionsDO>;
+      GOOGLE_CLIENT_SECRET?: string;
       GLOBAL_AGENT: DurableObjectNamespace<GlobalAgentDO>;
       REGION_AGENT: DurableObjectNamespace<RegionAgentDO>;
       H8S_LLM_PROVIDER?: string;

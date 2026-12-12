@@ -108,6 +108,8 @@ This boots 5 real Linux VMs (`proxy`, `us-east-1`, `us-east-2`, `eu-west-1`, `tr
 
 Sign in with Bouncer and choose **Add app**. Send a name, a website, a repository URL, or a description. The first message creates a private, persistent conversation for that app. You can switch apps or reopen the same link while a reply is streaming. Older chat links still work.
 
+On [hosted h8s](https://h8s.semistrict.com), open **Connections** in the sidebar to authorize Google Cloud project discovery or Cloudflare account discovery. Expand the count to check access, or ask an app chat “Which Google Cloud projects can you see?” The Google OAuth client belongs to `echophase-connectome-test`. The signed-in Google account determines the visible projects. Discovery gives h8s no permission to deploy. Each Bouncer user has a separate Durable Object for provider grants. Disconnect forgets the credentials in h8s. Revoke the grant in the provider's settings to remove it there as well.
+
 Try “Set up Catalog at https://catalog.example.org with executable server on port 8080, version v1. Check what’s missing before deployment.” The agent saves settings incrementally and discovers the favicon from the site. Paste a public GitHub URL (up to 16 MiB compressed and 30,000 files) to inspect the current revision, package scripts, deployable directories, and SQL migration files. Repositories under `semistrict` are reused. For other repositories h8s identifies a proposed fork destination. Inspection is read-only. Automatic forks, builds, and database migrations require a separate release integration.
 
 For a node rollout, the executable must already be available on the target workers. Ask for a deployment to start a rollout through the global agent. The default strategy is canary.
@@ -142,6 +144,7 @@ Set secrets in `.dev.vars` locally or via `cf` secrets in production:
 | `H8S_LLM_PROVIDER` / `H8S_LLM_MODEL` | Optional provider (`workers-ai`, `auto`, `anthropic`, `openai`, `google`) and model override |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | Enables raw SigV4 `aws_ec2_call` inside `GlobalAgentDO` |
 | `GCP_SERVICE_ACCOUNT_JSON` | Enables raw RS256 OAuth2 `gcp_compute_call` inside `GlobalAgentDO` |
+| `GOOGLE_CLIENT_SECRET` | Worker secret for the hosted Google OAuth client. Cloudflare uses PKCE without a client secret. |
 | `BOUNCER_ORIGIN_KEY_SEED` | Required outside loopback for Bouncer login across chat, bridge and node WebSockets |
 
 When using `auto` without a model key, Pi Durable automatically runs against `@earendil-works/pi-ai`'s `fauxProvider` so local development and deterministic Rewind CI runs exercise the exact same `Harness` and `defineTool` pipeline at zero token cost.

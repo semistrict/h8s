@@ -440,7 +440,7 @@ export class GlobalAgentDO extends DurableObject<Env> {
     ];
 
     const messaging = this.events.tools();
-    const setup = applicationTools(this.db, this.events, (at) => this.scheduleWake(at),
+    const setup = applicationTools(this.db, this.events, this.env.CONNECTIONS, (at) => this.scheduleWake(at),
       (request, actor) => this.deployService(request, actor));
     const readOnly = new Set(["list_apps", "list_regions", "list_skills", "load_skill", "get_region_snapshot"]);
     const shared = [...messaging, ...tools.filter((tool) => readOnly.has(tool.name))];

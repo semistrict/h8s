@@ -7,6 +7,7 @@ const worker = (live: boolean) => defineWorker({
   compatibilityDate: "2026-12-01",
   compatibilityFlags: ["nodejs_compat"],
   exports: {
+    ConnectionsDO: exports.durableObject({ storage: "sqlite" }),
     GlobalAgentDO: exports.durableObject({ storage: "sqlite" }),
     RegionAgentDO: exports.durableObject({ storage: "sqlite" }),
   },
@@ -15,6 +16,8 @@ const worker = (live: boolean) => defineWorker({
       AI: bindings.ai({ dev: { remote: true } }),
       SKILL_GIT: bindings.artifacts({ namespace: "h8s", dev: { remote: true } }),
     } : {}),
+    CONNECTIONS: bindings.durableObject({ worker: "hallucin8s", exportName: "ConnectionsDO" }),
+    GOOGLE_CLIENT_SECRET: bindings.secret(),
     GLOBAL_AGENT: bindings.durableObject({
       worker: "hallucin8s",
       exportName: "GlobalAgentDO",
