@@ -13,7 +13,7 @@ const accounts = z.object({
 
 // Only send ids and names to chat. Responses can contain addresses, labels and other private fields.
 export async function inventory(provider: Provider, access: string) {
-  const options = { headers: { Authorization: "Bearer " + access }, redirect: "error" as const,
+  const options = { headers: { Authorization: "Bearer " + access }, redirect: "manual" as const,
     signal: AbortSignal.timeout(12000) };
   const items: { id: string; name: string }[] = [];
   let cursor = "";

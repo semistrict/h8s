@@ -83,7 +83,10 @@ export async function exchange(provider: Provider, secret: string | undefined,
     body.set("grant_type", "refresh_token");
     body.set("refresh_token", proof.refresh);
   }
-  const response = await fetch(token, { method: "POST", body, redirect: "error", signal: AbortSignal.timeout(10000) });
+  // The deployed Workers compatibility date supports manual redirects. Never forward a grant.
+  const response = await fetch(token, {
+    method: "POST", body, redirect: "manual", signal: AbortSignal.timeout(10000),
+  });
   if (!response.ok) {
     const result = z.object({ error: z.string() }).safeParse(await response.json().catch(() => null));
     const error = result.data?.error;

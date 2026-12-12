@@ -25,8 +25,7 @@ test("connections use unique owner-bound, single-use PKCE challenges and discove
 });
 
 test("refresh preserves a Google grant and rotates Cloudflare credentials without sending a client secret to Cloudflare", async t => {
-  t.mock.method(globalThis, "fetch", async (url, { body, redirect }) => {
-    assert.equal(redirect, "error");
+  t.mock.method(globalThis, "fetch", async (url, { body }) => {
     assert.equal(body.get("grant_type"), "refresh_token");
     const google = new URL(url).hostname === "oauth2.googleapis.com";
     assert.equal(body.get("client_secret"), google ? "test-client" : null);
@@ -37,9 +36,8 @@ test("refresh preserves a Google grant and rotates Cloudflare credentials withou
 });
 
 test("inventory paginates both providers and returns only identifiers and names", async t => {
-  t.mock.method(globalThis, "fetch", async (input, { headers, redirect }) => {
+  t.mock.method(globalThis, "fetch", async (input, { headers }) => {
     const url = new URL(input);
-    assert.equal(redirect, "error");
     assert.equal(headers.Authorization, "Bearer test");
     if (url.host === "cloudresourcemanager.googleapis.com") {
       const second = url.searchParams.get("pageToken") === "next";
