@@ -46,7 +46,8 @@ test("only active sites opted in to monitoring wake again after five minutes", (
   assert.equal(nextCheck({ monitoring: true, site }), 301000);
 });
 
-import { githubRepo, detectLayout } from "./src/apps/source.ts";
+import { zipSync, strToU8 } from "fflate";
+import { githubRepo, detectLayout, inspectArchive } from "./src/apps/source.ts";
 import { rolloutId } from "./src/agent/rollout.ts";
 
 test("reuse owned GitHub repositories and plan a separate destination for other sources", () => {
@@ -73,4 +74,24 @@ test("monorepo deployment discovery keeps Worker targets separate from node comm
 test("only a concrete rollout ID can be checkpointed", () => {
   assert.equal(rolloutId("rollout-1-90c330"), "rollout-1-90c330");
   for (const invalid of [undefined, null, "undefined", "null", " ", {}]) assert.throws(() => rolloutId(invalid));
+});
+
+test("one immutable archive yields only script names and layout, never commands or arbitrary contents", () => {
+  const revision = "a".repeat(40);
+  const zip = zipSync({
+    "repo-main/web/package.json": strToU8(JSON.stringify({ scripts: { build: "private command", deploy: "private command" } })),
+    "repo-main/web/wrangler.toml": strToU8("private settings"),
+    "repo-main/web/migrations/001.sql": strToU8("private sql"),
+  });
+  const archive = new Uint8Array(zip.length + revision.length);
+  archive.set(zip);
+  archive[zip.length - 2] = revision.length;
+  archive.set(strToU8(revision), zip.length);
+  const result = inspectArchive(archive);
+  assert.equal(result.revision, revision);
+  assert.deepEqual(result.workers, ["web"]);
+  assert.deepEqual(result.scripts, [{ file: "web/package.json", commands: ["build", "deploy"] }]);
+  assert.equal(result.migrations, 1);
+  assert.doesNotMatch(JSON.stringify(result), /private/);
+  assert.throws(() => inspectArchive(zip), /revision/);
 });

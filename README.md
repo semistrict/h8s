@@ -108,7 +108,7 @@ This boots 5 real Linux VMs (`proxy`, `us-east-1`, `us-east-2`, `eu-west-1`, `tr
 
 Sign in with Bouncer and choose **Add app**. Send a name, a website, a repository URL, or a description. The first message creates a private, persistent conversation for that app. You can switch apps or reopen the same link while a reply is streaming. Older chat links still work.
 
-Try “Set up Catalog at https://catalog.example.org with executable server on port 8080, version v1. Check what’s missing before deployment.” The agent saves settings incrementally and discovers the favicon from the site. Paste a public GitHub URL to inspect the current revision, package scripts, deployable directories, and SQL migration files. Repositories under `semistrict` are reused. For other repositories h8s identifies a proposed fork destination. Inspection is read-only. Automatic forks, builds, and database migrations require a separate release integration.
+Try “Set up Catalog at https://catalog.example.org with executable server on port 8080, version v1. Check what’s missing before deployment.” The agent saves settings incrementally and discovers the favicon from the site. Paste a public GitHub URL (up to 16 MiB compressed and 30,000 files) to inspect the current revision, package scripts, deployable directories, and SQL migration files. Repositories under `semistrict` are reused. For other repositories h8s identifies a proposed fork destination. Inspection is read-only. Automatic forks, builds, and database migrations require a separate release integration.
 
 For a node rollout, the executable must already be available on the target workers. Ask for a deployment to start a rollout through the global agent. The default strategy is canary.
 

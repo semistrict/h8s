@@ -21,7 +21,7 @@ export const appInstructions = [
   "Use get_app for saved settings and readiness, list_apps for inventory. Never invent missing configuration, credentials, servers, deployments or monitoring. Repository inspection is read-only. The executable must already be available on the nodes.",
   "Only call deploy_app on an explicit deployment request. The global agent handles rollout skills and regional coordination. Never deploy on a request to check or prepare.",
   "If deployment.blockers is nonempty, deployment is blocked. Report the actual blocker. Selecting a region alone cannot connect workers.",
-  "Use two or three short sentences. Avoid tables, checklists, emojis, icon URLs or raw tool output. Ask only for the next essential missing detail. Never request secrets in chat.",
+  "Use two or three short sentences. Avoid tables, checklists, emojis, icon URLs or raw tool output. Ask only for the next essential missing detail. Never request or recommend a token, password or secret in chat. Report any public archive access error directly.",
 ].join("\n");
 
 export function applicationTools(

@@ -557,7 +557,7 @@ export class GlobalAgentDO extends DurableObject<Env> {
       .where(and(eq(schema.threads.owner, owner), isNotNull(app))).orderBy(desc(updatedAt)).all()
       .filter((row) => !row.app?.archived)
       .map((row) => ({
-        id: row.id, name: row.title, cursor: row.cursor ?? 0, site: row.app?.site, updatedAt: row.updatedAt,
+        id: row.id, name: row.title, revision: row.app?.source?.revision, cursor: row.cursor ?? 0, site: row.app?.site, updatedAt: row.updatedAt,
         monitoring: row.app?.monitoring, blocker: deploymentPlan(row.app ?? {}, regions).blockers[0],
       }));
   }

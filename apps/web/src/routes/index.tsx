@@ -107,6 +107,7 @@ function Chat() {
           {current ? <>
             <AppIcon key={current.id} app={current} />
             <span className="truncate font-medium tracking-tight">{current.name}</span>
+            {current.revision && <code title={current.revision} className="hidden text-xs text-neutral-400 sm:block">{current.revision.slice(0, 7)}</code>}
             {current.blocker && <span className="truncate text-xs text-neutral-400" title={current.blocker}>
               {current.blocker.split(". ")[0]}
             </span>}

@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { unzipSync } from "fflate";
 
 export function githubRepo(value: string) {
   const match = /^(?:https:\/\/github\.com\/)?([a-z0-9-]+)\/([a-z0-9_.-]+?)\/?$/i.exec(value.trim());
@@ -30,52 +30,68 @@ export function detectLayout(paths: string[]) {
     migrationExamples: migrations.slice(0, 3) };
 }
 
-const tree = z.object({ tree: z.array(z.object({ path: z.string(), type: z.string() })), truncated: z.boolean() });
+// The GitHub zip comment contains the source commit. Inspect one snapshot so the
+// detected layout and scripts cannot come from different revisions of HEAD.
+export function inspectArchive(bytes: Uint8Array) {
+  const decoder = new TextDecoder();
+  const revision = decoder.decode(bytes.subarray(-40));
+  const end = bytes.length - 62;
+  if (end < 0 || !/^[a-f0-9]{40}$/.test(revision) ||
+    new DataView(bytes.buffer, bytes.byteOffset).getUint32(end, true) !== 0x06054b50) {
+    throw new Error("Missing GitHub archive revision");
+  }
+  const paths: string[] = [];
+  let manifests = 0;
+  const files = unzipSync(bytes, {
+    filter({ name, originalSize }) {
+      if (name.endsWith("/")) return false;
+      const path = name.slice(name.indexOf("/") + 1);
+      if (paths.length >= 30000) throw new Error("Too many files to inspect");
+      paths.push(path);
+      return /(^|\/)package\.json$/.test(path) && originalSize <= 256 * 1024 && ++manifests <= 12;
+    },
+  });
+  const scripts = Object.entries(files).map(([name, data]) => {
+    const file = name.slice(name.indexOf("/") + 1);
+    try {
+      const manifest = JSON.parse(decoder.decode(data));
+      const commands = ["build", "dev", "start", "test", "deploy", "migrate"]
+        .filter((key) => typeof manifest.scripts?.[key] === "string");
+      return { file, commands };
+    } catch {
+      return { file, commands: null };
+    }
+  });
+  return { revision, ...detectLayout(paths), scripts };
+}
 
 export async function inspectRepository(value: string) {
   const repo = githubRepo(value);
   if (!repo) throw new Error("Use a GitHub repository URL or owner/repository.");
-  const base = "https://api.github.com/repos/" + repo.upstream;
-  async function get(path: string, accept = "application/vnd.github+json") {
-    const response = await fetch(base + path, {
-      headers: { Accept: accept, "User-Agent": "h8s-app-controller" },
-      redirect: "manual", signal: AbortSignal.timeout(9000),
-    });
-    if (!response.ok) throw new Error("GitHub returned HTTP " + response.status);
-    return response;
-  }
-  const revision = (await (await get("/commits/HEAD", "application/vnd.github.sha")).text()).trim();
-  if (!/^[a-f0-9]{40}$/.test(revision)) throw new Error("No GitHub commit found");
-  const response = await get("/git/trees/" + revision + "?recursive=1");
-  const reader = response.body!.getReader();
-  const decoder = new TextDecoder();
-  let data = "";
+  const response = await fetch("https://codeload.github.com/" + repo.upstream + "/zip/HEAD", {
+    headers: { "User-Agent": "h8s-app-controller" }, redirect: "manual", signal: AbortSignal.timeout(15000),
+  });
+  if (!response.ok || !response.body) throw new Error("GitHub public archive returned HTTP " + response.status);
+  const chunks: Uint8Array[] = [];
+  const reader = response.body.getReader();
+  let size = 0;
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-    data += decoder.decode(value, { stream: true });
-    if (data.length > 4_000_000) {
+    size += value.byteLength;
+    if (size > 16 * 1024 * 1024) {
       await reader.cancel();
-      throw new Error("Repository tree too large. Specify an app directory.");
+      throw new Error("Repository archive exceeds the 16 MiB inspection limit.");
     }
+    chunks.push(value);
   }
-  const listing = tree.parse(JSON.parse(data + decoder.decode()));
-  const files = listing.tree.filter((item) => item.type === "blob").map((item) => item.path);
-  const layout = detectLayout(files);
-  // Return known script names only. Repository text and commands never become agent instructions.
-  const manifests = files.filter((path) => path === "package.json" || layout.workers.some((dir) =>
-    path === dir + "/package.json")).slice(0, 4);
-  const scripts = await Promise.all(manifests.map(async (file) => {
-    const path = file.split("/").map(encodeURIComponent).join("/");
-    try {
-      const manifest = await get("/contents/" + path + "?ref=" + revision, "application/vnd.github.raw+json");
-      const { scripts } = z.object({ scripts: z.record(z.string(), z.string()).optional() }).parse(await manifest.json());
-      return { file, commands: ["build", "dev", "start", "test", "deploy", "migrate"].filter((key) => scripts?.[key]) };
-    } catch {
-      return { file, commands: null };
-    }
-  }));
-  return { ...repo, revision, checkedAt: Date.now(), truncated: listing.truncated, ...layout, scripts };
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ...repo, ...inspectArchive(bytes), checkedAt: Date.now() };
 }
 
 export type Source = Awaited<ReturnType<typeof inspectRepository>>;
