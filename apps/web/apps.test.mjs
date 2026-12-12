@@ -68,7 +68,11 @@ test("monorepo deployment discovery keeps Worker targets separate from node comm
   assert.equal(layout.manager, "pnpm");
   assert.equal(layout.migrations, 1);
   assert.deepEqual(layout.candidates.map((item) => item.kind), ["JavaScript", "Cloudflare Worker", "container", "Rust"]);
-  assert.equal(deploymentPlan({ source: layout }, regions).ready, false);
+  const plan = deploymentPlan({ source: layout, command: "pnpm dev" }, []);
+  assert.equal(plan.provider, "cloudflare");
+  assert.equal(plan.ready, false);
+  assert.doesNotMatch(plan.blockers.join(" "), /port\b|healthy workers/i);
+  assert.equal(deploymentPlan({ ...settings, source: layout, target: "cluster" }, regions).ready, true);
 });
 
 test("only a concrete rollout ID can be checkpointed", () => {

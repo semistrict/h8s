@@ -45,6 +45,12 @@ class Integrations extends RpcTarget {
   listRepositories() { return this.#call("list_repositories"); }
   listProjects() { return this.#call("list_cloud_targets", { provider: "google" }); }
   listAccounts() { return this.#call("list_cloud_targets", { provider: "cloudflare" }); }
+  listWorkers(query?: string, accountId?: string) {
+    const args: Record<string, string> = {};
+    if (query !== undefined) args.query = z.string().max(128).parse(query);
+    if (accountId !== undefined) args.accountId = z.string().max(32).parse(accountId);
+    return this.#call("list_cloudflare_workers", args);
+  }
   inspectRepository(repository: string) {
     return this.#call("inspect_selected_repository", { repository: z.string().max(512).parse(repository) });
   }
@@ -67,7 +73,7 @@ export default class extends WorkerEntrypoint {
     const env = {
       github: { listRepositories: () => api.listRepositories(), inspectRepository: repo => api.inspectRepository(repo) },
       google: { listProjects: () => api.listProjects() },
-      cloudflare: { listAccounts: () => api.listAccounts() },
+      cloudflare: { listAccounts: () => api.listAccounts(), listWorkers: (query, accountId) => api.listWorkers(query, accountId) },
       h8s: { getApp: () => api.getApp(), listApps: () => api.listApps(), listRegions: () => api.listRegions() },
     };
     const logs = [];
@@ -98,6 +104,7 @@ export function codeEvalTool(loader: WorkerLoader) {
       "Run a JavaScript async function body in a fresh isolated Worker. Use return for JSON, console.log for diagnostics.",
       "Await up to eight read-only calls using the current app's integrations. Inventory returns {items:[{id,name}],truncated} or {error}.",
       "env.github.listRepositories(), env.github.inspectRepository('semistrict/repo'), env.google.listProjects(), env.cloudflare.listAccounts(),",
+      "env.cloudflare.listWorkers(query?, accountId?) returns {items:[{name,modified,domains:[{hostname,environment}]}],truncated,warning?} or {error}.",
       "env.h8s.getApp(), env.h8s.listApps(), env.h8s.listRegions(). No raw network, packages, filesystem or secrets. Keep output under 16 KiB.",
     ].join(" "),
     parameters: {

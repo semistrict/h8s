@@ -584,7 +584,7 @@ export class GlobalAgentDO extends DurableObject<Env> {
       .map((row) => ({
         id: row.id, name: row.title, revision: row.app?.source?.revision, cursor: row.cursor ?? 0, site: row.app?.site, updatedAt: row.updatedAt,
         readOnly: row.owner !== subject, shared: !!row.sharedOrgId,
-        monitoring: row.app?.monitoring, blocker: deploymentPlan(row.app ?? {}, regions).blockers[0],
+        monitoring: row.app?.monitoring, blocker: row.app?.source || row.app?.command || row.app?.target ? deploymentPlan(row.app, regions).blockers[0] : undefined,
       }));
   }
 

@@ -26,7 +26,7 @@ export function auditHooks(env: Env, actor: (conversation: number) => AuditConte
         const codeHash = typeof code === "string"
           ? Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(code))),
             byte => byte.toString(16).padStart(2, "0")).join("") : undefined;
-        const provider = cloudProvider(call.arguments.provider);
+        const provider = call.name === "list_cloudflare_workers" ? "cloudflare" : cloudProvider(call.arguments.provider);
         await audit(env, { ...actor(api.conversationId), action: "tool." + call.name, outcome: "started",
           correlation: call.id, parent: call.parent?.callId, codeHash, provider });
         return undefined;

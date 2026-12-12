@@ -3,7 +3,7 @@ import type { Env } from "../env";
 import { begin, consume, exchange, ExchangeError, providers, type Grant, type Provider } from "../connections/oauth";
 import { githubArchive, githubInventory, isOwner, syncFork } from "../connections/github";
 import { githubRepo, inspectRepository } from "../apps/source";
-import { inventory } from "../connections/inventory";
+import { inventory, workerInventory } from "../connections/inventory";
 
 // One instance per Bouncer subject. No RPC returns a provider credential.
 export class ConnectionsDO extends DurableObject<Env> {
@@ -73,6 +73,16 @@ export class ConnectionsDO extends DurableObject<Env> {
       return await inventory(provider, grant.access);
     } catch {
       return { error: "Could not read " + provider + " inventory. Check the provider permissions." };
+    }
+  }
+
+  async listWorkers(search: Parameters<typeof workerInventory>[1]) {
+    const grant = await this.#grant("cloudflare");
+    if (!grant) return { error: "Open Connections in the sidebar and reconnect Cloudflare." };
+    try {
+      return await workerInventory(grant.access, search);
+    } catch {
+      return { error: "Could not read Cloudflare Worker metadata. Check the account and permissions." };
     }
   }
 

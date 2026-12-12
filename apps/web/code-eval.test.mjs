@@ -48,12 +48,13 @@ test("code_eval runs isolated JavaScript with bounded output and scoped RPC bind
     { ok: true, result: ["undefined", "object", "undefined"], logs: [] });
   const calls = await run(`return await Promise.all([
     env.github.listRepositories(), env.google.listProjects(), env.cloudflare.listAccounts(),
-    env.github.inspectRepository("semistrict/demo"), env.h8s.getApp()
+    env.github.inspectRepository("semistrict/demo"), env.h8s.getApp(), env.cloudflare.listWorkers("demo")
   ]);`);
   assert.deepEqual(calls.result, [
     { name: "list_repositories", args: {} }, { name: "list_cloud_targets", args: { provider: "google" } },
     { name: "list_cloud_targets", args: { provider: "cloudflare" } },
     { name: "inspect_selected_repository", args: { repository: "semistrict/demo" } }, { name: "get_app", args: {} },
+    { name: "list_cloudflare_workers", args: { query: "demo" } },
   ]);
   assert.equal((await run("return env.github.syncRepository()")).ok, false);
   assert.equal((await run("return env.HOST_ONLY")).result, null);

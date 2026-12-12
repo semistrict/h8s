@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { begin, consume, exchange, ExchangeError } from "./src/connections/oauth.ts";
-import { inventory } from "./src/connections/inventory.ts";
+import { inventory, workerInventory } from "./src/connections/inventory.ts";
 
 test("connections use unique owner-bound, single-use PKCE challenges and discovery permissions", async () => {
   for (const provider of ["google", "cloudflare", "github"]) {
@@ -83,4 +83,40 @@ test("the token exchange reports only safe, actionable failure categories", asyn
       return true;
     });
   }
+});
+
+test("Worker discovery joins all custom domain pages and returns only matching public metadata", async t => {
+  const accountId = "a".repeat(32);
+  const paths = [];
+  let denied = false;
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const url = new URL(input);
+    assert.equal(url.origin, "https://api.cloudflare.com");
+    assert.equal(init.redirect, "manual");
+    assert.equal(init.headers.Authorization, "Bearer test");
+    paths.push(url.pathname);
+    if (url.pathname === "/client/v4/accounts") return Response.json({ success: true, result: [{ id: accountId, name: "Test" }] });
+    assert.equal(url.pathname.startsWith("/client/v4/accounts/" + accountId + "/workers/"), true);
+    if (url.pathname.endsWith("/scripts")) return Response.json({ success: true, result: [
+      { id: "controller", modified_on: "today", bindings: ["private"] }, { id: "other" },
+    ] });
+    if (denied) return new Response("private", { status: 403 });
+    const page = url.searchParams.get("page");
+    return Response.json({ success: true, result_info: { total_pages: 2 }, result: [
+      { service: "controller", hostname: page === "1" ? "disabled.example.org" : "demo.example.org",
+        environment: "production", enabled: page === "2", zone_id: "private" },
+    ] });
+  });
+  const result = await workerInventory("test", { query: "DEMO" });
+  assert.deepEqual(result.items, [{ name: "controller", modified: "today",
+    domains: [{ hostname: "demo.example.org", environment: "production" }] }]);
+  assert.equal(result.truncated, false);
+  assert.equal(paths.length, 4);
+  assert.ok((await workerInventory("test", { accountId: "b".repeat(32) })).error);
+  assert.equal(paths.length, 5);
+  denied = true;
+  const partial = await workerInventory("test", { query: "control", accountId });
+  assert.match(partial.warning, /domains unavailable/);
+  assert.equal(partial.items[0].name, "controller");
+  assert.doesNotMatch(JSON.stringify(partial), /private/);
 });

@@ -16,6 +16,7 @@ export const appSettings = z.strictObject({
   command: z.string().trim().min(1).max(512).optional(),
   args: z.array(z.string().max(512)).max(64).optional(),
   port: z.number().int().min(1).max(65535).optional(),
+  target: z.enum(["cloudflare", "cluster"]).optional(),
   targetRegions: z.array(z.string().min(1).max(128)).max(64).optional(),
   strategy: z.enum(["canary", "rolling", "direct"]).optional(),
 });
@@ -51,8 +52,9 @@ export function publicSite(value: string): URL {
 }
 
 export function deploymentPlan(config: AppConfig, regions: { regionId: string; connectedNodes: number; status: string }[]) {
-  if (config.source?.workers.length && !config.command) {
-    return { ready: false, targets: [], blockers: ["Cloudflare deployment required"] };
+  if (config.target === "cloudflare" || (config.target !== "cluster" && config.source?.workers.length)) {
+    return { provider: "cloudflare", ready: false, targets: [],
+      blockers: ["Cloudflare Workers. This connection supports discovery only."] };
   }
   const missing = (["service", "command", "port", "version"] as const).filter((key) => !config[key]);
   const available = regions.filter((r) => r.connectedNodes > 0 && r.status === "healthy").map((r) => r.regionId);
