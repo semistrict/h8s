@@ -65,13 +65,13 @@ export function inspectArchive(bytes: Uint8Array) {
   return { revision, ...detectLayout(paths), scripts };
 }
 
-export async function inspectRepository(value: string) {
+export async function inspectRepository(value: string, archive?: Response) {
   const repo = githubRepo(value);
   if (!repo) throw new Error("Use a GitHub repository URL or owner/repository.");
-  const response = await fetch("https://codeload.github.com/" + repo.upstream + "/zip/HEAD", {
+  const response = archive ?? await fetch("https://codeload.github.com/" + repo.upstream + "/zip/HEAD", {
     headers: { "User-Agent": "h8s-app-controller" }, redirect: "manual", signal: AbortSignal.timeout(15000),
   });
-  if (!response.ok || !response.body) throw new Error("GitHub public archive returned HTTP " + response.status);
+  if (!response.ok || !response.body) throw new Error("GitHub archive returned HTTP " + response.status);
   const chunks: Uint8Array[] = [];
   const reader = response.body.getReader();
   let size = 0;

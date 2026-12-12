@@ -5,8 +5,12 @@ import { Cloud, Plug, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { Provider } from "./oauth";
 
-const labels = { google: "Google Cloud", cloudflare: "Cloudflare" };
+const labels = { github: "GitHub", google: "Google Cloud", cloudflare: "Cloudflare" };
+const descriptions = { github: "Selected repositories and fork sync", google: "Project discovery", cloudflare: "Account and Worker metadata" };
+const nouns = { github: "repository", google: "project", cloudflare: "account" };
+const plurals = { github: "repositories", google: "projects", cloudflare: "accounts" };
 const failures = new Map([
+  ["account", "Sign in to GitHub with the semistrict account."],
   ["expired", "The sign-in window expired. Choose Connect to start again."],
   ["stale", "This sign-in link is no longer active. Use the latest tab or choose Connect again."],
   ["denied", "Access wasn’t granted. You can reconnect when you’re ready."],
@@ -36,17 +40,20 @@ function Account({ provider, connected }: Status) {
       <Cloud className="size-5 text-neutral-400" />
       <div className="flex-1">
         <h3 className="font-medium">{labels[provider]}</h3>
-        <p className="text-xs text-neutral-400">{provider === "google" ? "Project discovery" : "Account and Worker metadata"}</p>
+        <p className="text-xs text-neutral-400">{descriptions[provider]}</p>
       </div>
       <form method="post" action={"/api/connections" + path + (connected ? "/disconnect" : "/start")}>
         <button className="rounded-full bg-white/10 px-3 py-2 text-sm hover:bg-white/15">{connected ? "Disconnect" : "Connect"}</button>
       </form>
     </div>
+    {provider === "github" && <a className="mt-2 inline-block text-xs text-orange-200 hover:underline" href="https://github.com/apps/h8s-semistrict/installations/new">
+      {connected ? "Manage repositories on GitHub" : "Install on GitHub and select repositories first"}
+    </a>}
     {connected && <div className="mt-3 text-sm text-neutral-300">
-      {failed ? <p role="alert">Couldn’t read inventory. Check permissions or reconnect.</p>
+      {failed ? <p role="alert">{data && "error" in data ? data.error : "Couldn’t read inventory. Check permissions or reconnect."}</p>
         : !data || "error" in data ? "Checking access…"
         : <details>
-          <summary className="cursor-pointer">{data.items.length}{data.truncated ? "+" : ""} {provider === "google" ? "projects" : "accounts"} visible</summary>
+          <summary className="cursor-pointer">{data.items.length}{data.truncated ? "+" : ""} {data.items.length === 1 ? nouns[provider] : plurals[provider]} visible</summary>
           <ul className="mt-2 max-h-40 overflow-auto text-xs">
             {data.items.map(item => <li key={item.id} className="break-all py-1">{item.name} <span className="text-neutral-400">{item.id}</span></li>)}
           </ul>
@@ -64,7 +71,7 @@ export function Connections() {
     const name = url.searchParams.get("connection");
     const error = url.searchParams.get("connection_error");
     if (name === "failed") setFailure("Connection didn’t finish. Choose Connect to try again.");
-    if ((name === "google" || name === "cloudflare") && error) {
+    if ((name === "google" || name === "cloudflare" || name === "github") && error) {
       setFailure(labels[name] + " — " + (failures.get(error) ?? "Connection didn’t finish."));
     }
     setOpen(true);
@@ -85,7 +92,7 @@ export function Connections() {
           <Dialog.Close render={<Button className="icon" aria-label="Close connections" />}><X /></Dialog.Close>
         </div>
         <Dialog.Description className="mt-1 mb-5 text-sm text-neutral-400">
-          App chats can list your cloud targets. Connecting won’t deploy an app.
+          App chats can inspect selected repositories and list cloud targets. Connecting won’t sync or deploy an app.
         </Dialog.Description>
         {failure && <p role="alert" className="pb-3 text-sm text-orange-200">{failure}</p>}
         {status.data?.map(item => <Account key={item.provider} {...item} />)}

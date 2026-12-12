@@ -17,6 +17,7 @@ const worker = (live: boolean) => defineWorker({
       SKILL_GIT: bindings.artifacts({ namespace: "h8s", dev: { remote: true } }),
     } : {}),
     CONNECTIONS: bindings.durableObject({ worker: "hallucin8s", exportName: "ConnectionsDO" }),
+    GH_APP_CLIENT_SECRET: bindings.secret(),
     GOOGLE_CLIENT_SECRET: bindings.secret(),
     GLOBAL_AGENT: bindings.durableObject({
       worker: "hallucin8s",

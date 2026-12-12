@@ -11,6 +11,7 @@ export interface Env {
   AI?: Ai;
   SKILL_GIT?: Artifacts;
   CONNECTIONS: DurableObjectNamespace<ConnectionsDO>;
+  GH_APP_CLIENT_SECRET?: string;
   GOOGLE_CLIENT_SECRET?: string;
   GLOBAL_AGENT: DurableObjectNamespace<GlobalAgentDO>;
   REGION_AGENT: DurableObjectNamespace<RegionAgentDO>;
@@ -33,6 +34,7 @@ declare global {
       AI?: Ai;
       SKILL_GIT?: Artifacts;
       CONNECTIONS: DurableObjectNamespace<ConnectionsDO>;
+      GH_APP_CLIENT_SECRET?: string;
       GOOGLE_CLIENT_SECRET?: string;
       GLOBAL_AGENT: DurableObjectNamespace<GlobalAgentDO>;
       REGION_AGENT: DurableObjectNamespace<RegionAgentDO>;

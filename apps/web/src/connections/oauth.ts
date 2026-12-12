@@ -1,8 +1,14 @@
 import { z } from "zod";
 
-export const providers = ["google", "cloudflare"] as const;
+export const providers = ["google", "cloudflare", "github"] as const;
 export type Provider = typeof providers[number];
 const settings = {
+  github: {
+    client: "Iv23ligroLs4CpOuFFYo",
+    authorize: "https://github.com/login/oauth/authorize",
+    token: "https://github.com/login/oauth/access_token",
+    scope: "",
+  },
   google: {
     client: "1009040482268-v0aak7ea6fegj7ns7e9boan82cqrk8s5.apps.googleusercontent.com",
     authorize: "https://accounts.google.com/o/oauth2/v2/auth",
@@ -36,7 +42,7 @@ export async function begin(provider: Provider) {
   const pending = { verifier, state: crypto.randomUUID(), expires: Date.now() + consentWindow };
   const url = new URL(authorize);
   url.search = new URLSearchParams({
-    client_id: client, redirect_uri: callback(provider), response_type: "code", scope,
+    client_id: client, redirect_uri: callback(provider), ...(provider === "github" ? { login: "semistrict" } : { response_type: "code", scope }),
     state: pending.state, code_challenge_method: "S256", code_challenge: encode(new Uint8Array(digest)),
     ...(provider === "google" ? { access_type: "offline", prompt: "consent" } : {}),
   }).toString();
@@ -71,11 +77,11 @@ const tokens = z.object({
 export async function exchange(provider: Provider, secret: string | undefined,
   proof: { code: string; verifier: string } | { refresh: string }): Promise<Grant> {
   const { client, token } = settings[provider];
-  if (provider === "google" && !secret) throw new ExchangeError("client");
+  if (provider !== "cloudflare" && !secret) throw new ExchangeError("client");
   const body = new URLSearchParams({ client_id: client });
-  if (provider === "google") body.set("client_secret", secret!);
+  if (provider !== "cloudflare" && secret) body.set("client_secret", secret);
   if ("code" in proof) {
-    body.set("grant_type", "authorization_code");
+    if (provider !== "github") body.set("grant_type", "authorization_code");
     body.set("redirect_uri", callback(provider));
     body.set("code", proof.code);
     body.set("code_verifier", proof.verifier);
@@ -85,14 +91,16 @@ export async function exchange(provider: Provider, secret: string | undefined,
   }
   // The deployed Workers compatibility date supports manual redirects. Never forward a grant.
   const response = await fetch(token, {
-    method: "POST", body, redirect: "manual", signal: AbortSignal.timeout(10000),
+    method: "POST", body, headers: { Accept: "application/json" }, redirect: "manual", signal: AbortSignal.timeout(10000),
   });
-  if (!response.ok) {
-    const result = z.object({ error: z.string() }).safeParse(await response.json().catch(() => null));
-    const error = result.data?.error;
-    throw new ExchangeError(error === "invalid_client" ? "client" : error === "invalid_grant" ? "grant" : "exchange");
+  const payload = await response.json().catch(() => null);
+  const error = z.object({ error: z.string() }).safeParse(payload).data?.error;
+  if (!response.ok || error) {
+    if (error === "invalid_client" || error === "incorrect_client_credentials") throw new ExchangeError("client");
+    if (error === "invalid_grant" || error === "bad_verification_code") throw new ExchangeError("grant");
+    throw new ExchangeError("exchange");
   }
-  const data = tokens.safeParse(await response.json());
+  const data = tokens.safeParse(payload);
   if (!data.success) throw new Error("Invalid authorization response");
   return {
     access: data.data.access_token, expires: Date.now() + data.data.expires_in * 1000,

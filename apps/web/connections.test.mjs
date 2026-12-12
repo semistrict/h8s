@@ -5,7 +5,7 @@ import { begin, consume, exchange, ExchangeError } from "./src/connections/oauth
 import { inventory } from "./src/connections/inventory.ts";
 
 test("connections use unique owner-bound, single-use PKCE challenges and discovery permissions", async () => {
-  for (const provider of ["google", "cloudflare"]) {
+  for (const provider of ["google", "cloudflare", "github"]) {
     const { url, pending } = await begin(provider);
     const params = new URL(url).searchParams;
     assert.equal(params.get("redirect_uri"), "https://h8s.semistrict.com/api/connections/" + provider + "/callback");
@@ -13,7 +13,7 @@ test("connections use unique owner-bound, single-use PKCE challenges and discove
     assert.equal(params.get("code_challenge"), createHash("sha256").update(pending.verifier).digest("base64url"));
     assert.equal(url.includes(pending.verifier), false);
     assert.equal(params.get("scope"), provider === "google" ? "https://www.googleapis.com/auth/cloudplatformprojects.readonly"
-      : "account-settings.read workers-scripts.metadata_read");
+      : provider === "cloudflare" ? "account-settings.read workers-scripts.metadata_read" : null);
     const key = provider + ":pending";
     const store = new Map([[key, pending]]);
     const state = params.get("state");
@@ -56,7 +56,7 @@ test("inventory paginates both providers and returns only identifiers and names"
 test("a long interactive sign-in can complete once, while a timed-out request is discarded", async t => {
   const start = Date.now();
   const clock = t.mock.method(Date, "now", () => start);
-  for (const provider of ["google", "cloudflare"]) {
+  for (const provider of ["google", "cloudflare", "github"]) {
     clock.mock.mockImplementation(() => start);
     const { pending } = await begin(provider);
     const store = new Map([[provider + ":pending", pending]]);

@@ -594,7 +594,7 @@ export class GlobalAgentDO extends DurableObject<Env> {
     const { harness, modelRef } = await this.getRuntime();
     const agent = {
       model: modelRef, instructions: appInstructions, maxTurns: 12,
-      tools: this.appTools.filter((tool) => canDeploy || tool.name !== "deploy_app"),
+      tools: this.appTools.filter((tool) => canDeploy || (tool.name !== "deploy_app" && tool.name !== "sync_repository")),
     };
     const conversation = id ? await this.ownedConversation(owner, id) :
       await harness.createConversation({ ownership: { kind: "ownerless" }, agent }, BACKGROUND_CONTEXT);
