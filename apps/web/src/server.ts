@@ -1,3 +1,4 @@
+import { createOrganization } from "./server/organizations";
 import { handleConnections } from "./server/connections";
 export { ConnectionsDO } from "./do/connections";
 import { handleThreads } from "./server/threads";
@@ -5,7 +6,7 @@ import type { DeployRequest, NodeEvent, RegionRegistration } from "@h8s/protocol
 import { NodeEventSchema } from "@h8s/protocol";
 import handler from "@tanstack/react-start/server-entry";
 import type { Env } from "./env";
-import { withBouncer } from "./lib/bouncer";
+import { withBouncer, type AuthUser } from "./lib/bouncer";
 
 export { GlobalAgentDO, RegionAgentDO } from "./do";
 
@@ -15,14 +16,15 @@ export { GlobalAgentDO, RegionAgentDO } from "./do";
  */
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    return withBouncer(request, env, () => routeRequest(request, env));
+    return withBouncer(request, env, (user) => routeRequest(request, env, user));
   },
 };
 
-async function routeRequest(request: Request, env: Env): Promise<Response> {
+async function routeRequest(request: Request, env: Env, user: AuthUser): Promise<Response> {
   const url = new URL(request.url);
-  if (url.pathname === "/api/connections" || url.pathname.startsWith("/api/connections/")) return handleConnections(request, env);
-  if (url.pathname === "/api/threads") return handleThreads(request, env);
+  if (url.pathname === "/api/connections" || url.pathname.startsWith("/api/connections/")) return handleConnections(request, env, user);
+  if (url.pathname === "/api/organizations") return createOrganization(request, env, user);
+  if (url.pathname === "/api/threads") return handleThreads(request, env, user);
 
   // Outbound WebSocket upgrade from `h8s-node` daemons across AWS/GCP/bare-metal.
   const wsMatch = url.pathname.match(/^\/ws\/regions\/([^/]+)\/nodes\/([^/]+)$/);

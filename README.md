@@ -106,7 +106,11 @@ This boots 5 real Linux VMs (`proxy`, `us-east-1`, `us-east-2`, `eu-west-1`, `tr
 
 ## Operator chat
 
-Sign in with Bouncer and choose **Add app**. Send a name, a website, a repository URL, or a description. The first message creates a private, persistent conversation for that app. You can switch apps or reopen the same link while a reply is streaming. Older chat links still work.
+Sign in with Bouncer and choose **Add app**. Send a name, a website, a repository URL, or a description. The first message creates a persistent conversation for that app. You can switch apps or reopen the same link while a reply is streaming. Older chat links still work.
+
+With an active Bouncer organization, new chats show the organization name in the header. Choose **Private** before the first message to keep a chat to yourself. Without an organization, chats are private. To share an existing chat, click **Private** and confirm that the organization can read its full history and future replies. Click **Shared** to stop sharing. Archiving also removes the share. Keep sensitive details out of shared messages, including prompts that ask the agent to display account information.
+
+An app admin can use **Set up organization** to create the first organization. Bouncer assigns new members the **Viewer** role by default. Viewers can read shared conversations in the selected organization. Only the owner with operator or admin access can prompt the agent, stop a response, archive the app or change sharing. Connection management and cluster actions require operator or admin access.
 
 On [hosted h8s](https://h8s.semistrict.com), open **Connections** in the sidebar to authorize Google Cloud project discovery or Cloudflare account discovery. Expand the count to check access, or ask an app chat “Which Google Cloud projects can you see?” The Google OAuth client belongs to `echophase-connectome-test`. The signed-in Google account determines the visible projects. Discovery gives h8s no permission to deploy. Each Bouncer user has a separate Durable Object for provider grants. Disconnect forgets the credentials in h8s. Revoke the grant in the provider's settings to remove it there as well.
 

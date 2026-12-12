@@ -47,7 +47,7 @@ function frame(view: ConversationView): ChatFrame {
 }
 
 // The watch attaches before the first frame, so a fast answer cannot race the subscription.
-export async function threadStream(conversation: Conversation) {
+export async function threadStream(conversation: Conversation, canRead?: () => boolean) {
   const watch = await conversation.watch(BACKGROUND_CONTEXT, { min: 500 });
   const encoder = new TextEncoder();
   let ended = false;
@@ -58,6 +58,12 @@ export async function threadStream(conversation: Conversation) {
     start(controller) {
       function publish(view: ConversationView) {
         if (ended) return;
+        if (canRead && !canRead()) {
+          ended = true;
+          controller.close();
+          void watch.stop();
+          return;
+        }
         const update = frame(view);
         let keep = 0;
         while (keep < previous.length && previous[keep].id === update.messages[keep]?.id &&

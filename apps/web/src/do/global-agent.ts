@@ -23,7 +23,7 @@ import { applicationTools, appInstructions } from "../apps/tools";
 import { deploymentPlan, nextCheck, type Application } from "../apps/model";
 import { inspectSite } from "../apps/site";
 import { defineTool, type ConversationId, type ToolRegistration } from "@earendil-works/pi-durable";
-import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { drizzle, type DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import migrations from "../../drizzle/global/migrations.js";
@@ -548,39 +548,67 @@ export class GlobalAgentDO extends DurableObject<Env> {
     return this.mapRegion(row);
   }
 
-  listThreads(owner: string): Application[] {
-    const { id, title, updatedAt, app } = schema.threads;
+  // Shares grant read access only. Tools and all writes still use the original owner.
+  private visibleThreads(subject: string, orgId?: string) {
+    const { owner, sharedOrgId, app, parentId } = schema.threads;
+    const own = eq(owner, subject);
+    return and(isNull(parentId), isNotNull(app), orgId ? or(own, and(
+      eq(sharedOrgId, orgId), sql`coalesce(json_extract(${app}, '$.archived'), 0) = 0`,
+    )) : own);
+  }
+
+  listThreads(subject: string, orgId?: string): Application[] {
+    const { id, title, updatedAt, app, owner, sharedOrgId } = schema.threads;
     const regions = this.db.select().from(schema.regions).all();
     const { agent, cursor } = schema.agentInboxes;
-    return this.db.select({ id, title, updatedAt, app, cursor }).from(schema.threads)
+    return this.db.select({ id, title, updatedAt, app, owner, sharedOrgId, cursor }).from(schema.threads)
       .leftJoin(schema.agentInboxes, eq(agent, id))
-      .where(and(eq(schema.threads.owner, owner), isNotNull(app))).orderBy(desc(updatedAt)).all()
+      .where(this.visibleThreads(subject, orgId)).orderBy(desc(updatedAt)).all()
       .filter((row) => !row.app?.archived)
       .map((row) => ({
         id: row.id, name: row.title, revision: row.app?.source?.revision, cursor: row.cursor ?? 0, site: row.app?.site, updatedAt: row.updatedAt,
+        readOnly: row.owner !== subject, shared: !!row.sharedOrgId,
         monitoring: row.app?.monitoring, blocker: deploymentPlan(row.app ?? {}, regions).blockers[0],
       }));
+  }
+
+  shareThread(owner: string, id: string, orgId: string | null) {
+    const threads = schema.threads;
+    const row = this.db.select().from(threads).where(eq(threads.id, id)).get();
+    if (!row?.app || row.parentId || row.app.archived || row.owner !== owner) return false;
+    if (orgId && row.sharedOrgId && row.sharedOrgId !== orgId) return false;
+    this.db.update(threads).set({ sharedOrgId: orgId }).where(eq(threads.id, id)).run();
+    return true;
   }
 
   archiveApp(owner: string, id: string) {
     const row = this.db.select().from(schema.threads).where(eq(schema.threads.id, id)).get();
     if (!row?.app || row.owner !== owner) return false;
-    this.db.update(schema.threads).set({ app: { ...row.app, archived: true, monitoring: false } }).where(eq(schema.threads.id, id)).run();
+    this.db.update(schema.threads).set({ sharedOrgId: null, app: { ...row.app, archived: true, monitoring: false } }).where(eq(schema.threads.id, id)).run();
     return true;
   }
 
   private async ownedConversation(owner: string, id: string) {
     const row = this.db.select().from(schema.threads).where(eq(schema.threads.id, id)).get();
     if (!row || row.owner !== owner) return null;
-    const { harness } = await this.getRuntime();
-    harness.resume();
-    return harness.conversation(row.conversation as ConversationId, BACKGROUND_CONTEXT);
+    return this.openConversation(row.conversation);
   }
 
-  async readThread(owner: string, id: string) {
-    const conversation = await this.ownedConversation(owner, id);
+  private async openConversation(conversation: number) {
+    const { harness } = await this.getRuntime();
+    harness.resume();
+    return harness.conversation(conversation as ConversationId, BACKGROUND_CONTEXT);
+  }
+
+  async readThread(subject: string, id: string, orgId?: string) {
+    const threads = schema.threads;
+    const visible = () => this.db.select({ owner: threads.owner, conversation: threads.conversation })
+      .from(threads).where(and(eq(threads.id, id), this.visibleThreads(subject, orgId))).get();
+    const row = visible();
+    if (!row) return null;
+    const conversation = await this.openConversation(row.conversation);
     if (!conversation) return null;
-    return threadStream(conversation);
+    return threadStream(conversation, row.owner === subject ? undefined : () => !!visible());
   }
 
   async stopThread(owner: string, id: string) {
@@ -590,7 +618,7 @@ export class GlobalAgentDO extends DurableObject<Env> {
     return true;
   }
 
-  async promptThread(owner: string, id: string | undefined, prompt: string, canDeploy: boolean) {
+  async promptThread(owner: string, id: string | undefined, prompt: string, canDeploy: boolean, sharedOrgId?: string) {
     const { harness, modelRef } = await this.getRuntime();
     const agent = {
       model: modelRef, instructions: appInstructions, maxTurns: 12,
@@ -611,7 +639,7 @@ export class GlobalAgentDO extends DurableObject<Env> {
     } else {
       // Tools resolve the app by conversation, including during the very first turn.
       this.db.insert(schema.threads).values({
-        id: appId, owner, conversation: conversation.id, title: "New app", app: {}, updatedAt: Date.now(),
+        id: appId, owner, sharedOrgId, conversation: conversation.id, title: "New app", app: {}, updatedAt: Date.now(),
       }).run();
     }
     try {

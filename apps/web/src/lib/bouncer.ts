@@ -7,7 +7,29 @@ export interface AuthUser {
   sub: string;
   name: string;
   role: string;
+  canWrite: boolean;
+  appAdmin?: boolean;
+  orgId?: string;
+  orgName?: string;
   provider: "bouncer" | "local-dev";
+}
+
+const localUser: AuthUser = {
+  sub: "usr_local_dev", name: "local-operator", role: "admin", canWrite: true, provider: "local-dev",
+};
+
+export function authUser(user: BouncerUser): AuthUser {
+  const roles = [user.role, ...user.roles];
+  const viewer = roles.includes("viewer");
+  const canWrite = !viewer && (roles.includes("admin") || roles.includes("operator") ||
+    (!user.orgId && user.appRole === "admin"));
+  // Only pass an organization to the storage layer when the policy grants shared reads.
+  const orgId = user.permissions.includes("threads:read") ? user.orgId : undefined;
+  return {
+    sub: user.sub, name: user.name ?? user.username ?? user.sub,
+    role: user.role, canWrite, appAdmin: user.appRole === "admin", provider: "bouncer",
+    orgId, orgName: orgId ? user.orgName : undefined,
+  };
 }
 
 export function createBouncerClient(request: Request, env: Env): BouncerClient | null {
@@ -28,10 +50,13 @@ export function createBouncerClient(request: Request, env: Env): BouncerClient |
     originKey: { seed },
     cache: sharedCache,
     name: "hallucin8s (h8s)",
-    defaultRole: "operator",
+    orgs: true,
+    autoDomainOrgs: false,
+    defaultRole: "viewer",
     roles: {
-      admin: ["cluster:deploy", "regions:manage"],
-      operator: ["cluster:deploy", "cluster:read"],
+      viewer: ["threads:read"],
+      admin: ["threads:read", "cluster:deploy", "regions:manage"],
+      operator: ["threads:read", "cluster:deploy", "cluster:read"],
     },
     requestName: true,
     requestUsername: true,
@@ -43,9 +68,9 @@ export function createBouncerClient(request: Request, env: Env): BouncerClient |
   });
 }
 
-export async function withBouncer(request: Request, env: Env, next: () => Promise<Response>): Promise<Response> {
+export async function withBouncer(request: Request, env: Env, next: (user: AuthUser) => Promise<Response>): Promise<Response> {
   const client = createBouncerClient(request, env);
-  if (!client) return next();
+  if (!client) return next(localUser);
 
   const handled = await client.handleRequest(request);
   if (handled) return handled;
@@ -53,7 +78,11 @@ export async function withBouncer(request: Request, env: Env, next: () => Promis
   const session = await client.getSession(request);
   let response: Response;
   if (session.user && !session.user.waitlisted) {
-    response = await next();
+    const user = authUser(session.user);
+    const path = new URL(request.url).pathname;
+    const readable = request.method === "GET" &&
+      (path === "/api/threads" || (!path.startsWith("/api/") && !path.startsWith("/ws/")));
+    response = user.canWrite || readable ? await next(user) : new Response(null, { status: 403 });
   } else {
     const url = new URL(request.url);
     const page = request.method === "GET" && (url.pathname === "/" || url.pathname === "/skills");
@@ -75,32 +104,11 @@ export async function getAuthUser(request: Request, env: Env): Promise<{
   setCookie?: string[];
 }> {
   const client = createBouncerClient(request, env);
-  if (!client) {
-    return {
-      bouncerEnabled: false,
-      user: {
-        sub: "usr_local_dev",
-        name: "local-operator",
-        role: "admin",
-        provider: "local-dev",
-      },
-    };
-  }
-
+  if (!client) return { bouncerEnabled: false, user: localUser };
   const session = await client.getSession(request, { refresh: false });
-  if (!session.user) {
-    return { bouncerEnabled: true, user: null, setCookie: session.setCookie };
-  }
-
-  const u: BouncerUser = session.user;
   return {
     bouncerEnabled: true,
     setCookie: session.setCookie,
-    user: {
-      sub: u.sub,
-      name: u.name ?? u.username ?? u.sub,
-      role: u.role ?? u.appRole ?? "operator",
-      provider: "bouncer",
-    },
+    user: session.user && !session.user.waitlisted ? authUser(session.user) : null,
   };
 }

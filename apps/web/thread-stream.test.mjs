@@ -68,3 +68,23 @@ test("agent messages appear as attributed notes and cannot impersonate a user pr
   assert.match(note.content, /from Orders/);
   assert.match(note.content, /Paused rollout/);
 });
+
+test("a withdrawn share stops a live watch before publishing another frame", async () => {
+  let shared = true;
+  let stopped = false;
+  const stream = await threadStream({ watch: async () => ({
+    value: { entries: [], docs: { "pi.live": { run: {} } } },
+    closed: new Promise(() => {}),
+    async start(listener) {
+      shared = false;
+      await listener({ kind: "value", value: {
+        entries: [{ id: 1, model: [{ role: "assistant", content: "private" }] }], docs: {},
+      } });
+    },
+    async stop() { stopped = true; },
+  }) }, () => shared);
+  const frame = JSON.parse(await new Response(stream).text());
+  assert.deepEqual(frame.messages, []);
+  assert.equal(frame.running, true);
+  assert.ok(stopped);
+});

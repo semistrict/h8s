@@ -4,40 +4,52 @@ import { Dialog } from "@base-ui/react/dialog";
 import { Input } from "@base-ui/react/input";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
-import { Archive, Layers3, LogOut, Menu, PanelLeft, Plus, Search, X } from "lucide-react";
+import { Archive, Eye, Layers3, Lock, LogOut, Menu, PanelLeft, Plus, Search, Users, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { AppIcon } from "@/apps/icon";
 import { listApps, post } from "@/chat/api";
+import { OrganizationSetup } from "@/chat/organization";
 import { Conversation } from "@/chat/conversation";
 import { getSessionFn } from "@/server/cluster";
 
 export const Route = createFileRoute("/")({ component: Chat });
 
 function Chat() {
-  const [id, setId] = useState<string>();
+  const [selected, setSelected] = useState<string>();
   const [draft, setDraft] = useState(0);
   const [collapsed, setCollapsed] = useState(false);
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState("");
-  const { data: session } = useQuery({ queryKey: ["session"], queryFn: () => getSessionFn() });
+  const [privateDraft, setPrivateDraft] = useState(false);
+  const { data: session, error } = useQuery({
+    queryKey: ["session"], queryFn: () => getSessionFn(), refetchInterval: 60_000,
+  });
+  const user = session?.user;
+  const canWrite = !!user?.canWrite;
+  const org = user?.orgName || user?.orgId;
   const apps = useQuery({
-    queryKey: ["apps"], queryFn: listApps, enabled: typeof window !== "undefined",
-    refetchInterval: (query) => query.state.data?.length ? 15_000 : false,
+    queryKey: ["apps", user?.sub, user?.orgId, canWrite], queryFn: listApps, enabled: !!user,
+    refetchInterval: user?.orgId ? 5_000 : 15_000,
   });
   useEffect(() => {
-    const sync = () => setId(location.hash.slice(1) || undefined);
+    const sync = () => setSelected(location.hash.slice(1) || undefined);
     sync();
     window.addEventListener("hashchange", sync);
     return () => window.removeEventListener("hashchange", sync);
   }, []);
 
+  const id = canWrite ? selected : apps.data?.find((app) => app.id === selected)?.id ?? apps.data?.[0]?.id;
+
   function select(next?: string) {
     setOpen(false);
     setFilter("");
-    if (!next) setDraft((n) => n + 1);
+    if (!next) {
+      setDraft((n) => n + 1);
+      setPrivateDraft(false);
+    }
     if (next !== id) {
       history.pushState(null, "", next ? "#" + next : "/");
-      setId(next);
+      setSelected(next);
     }
   }
 
@@ -48,7 +60,21 @@ function Chat() {
       void apps.refetch();
     },
   });
+  const share = useMutation({
+    mutationFn: (action: { id: string; shareWith: string | null }) => post({ type: "share", ...action }),
+    onSuccess: () => apps.refetch(),
+  });
   const current = apps.data?.find((app) => app.id === id);
+  const readOnly = !canWrite || !!current?.readOnly;
+  const shareWith = !id && !privateDraft ? user?.orgId : undefined;
+  const shared = current?.shared ?? !!shareWith;
+  function toggleSharing() {
+    if (!id) return setPrivateDraft(!privateDraft);
+    if (shared) return share.mutate({ id, shareWith: null });
+    if (user?.orgId && window.confirm(`Share the full history and future messages of this app with everyone in ${org}? They will have view-only access.`)) {
+      share.mutate({ id, shareWith: user.orgId });
+    }
+  }
   const matches = apps.data?.filter((app) => app.name.toLowerCase().includes(filter.trim().toLowerCase()));
   const sidebar = (
     <div className="flex h-full w-68 flex-col bg-[#151617] p-3">
@@ -59,7 +85,7 @@ function Chat() {
           {open ? <X /> : <PanelLeft />}
         </Button>
       </div>
-      <Button className="row bg-white/[.07] font-medium" onClick={() => select()}><Plus />Add app</Button>
+      {canWrite && <Button className="row bg-white/[.07] font-medium" onClick={() => select()}><Plus />Add app</Button>}
       <label className="row mt-1">
         <Search />
         <Input aria-label="Search apps" placeholder="Search apps" className="min-w-0 flex-1 outline-none placeholder:text-neutral-400" value={filter} onValueChange={setFilter} />
@@ -70,6 +96,7 @@ function Chat() {
           <Button key={app.id} aria-current={id === app.id ? "page" : undefined}
             className="row w-full text-left aria-current:bg-white/10" onClick={() => select(app.id)}>
             <AppIcon app={app} /><span className="truncate">{app.name}</span>
+            {app.readOnly && <Eye aria-label="View only" className="text-neutral-500" />}
             {app.monitoring && app.site && <span
               className={`ml-auto size-2 shrink-0 rounded-full ${app.site.status && app.site.status < 400 ? "bg-emerald-400" : "bg-orange-400"}`}
               title={`${app.site.status ? "HTTP " + app.site.status : "Unreachable"} · Checked ${new Date(app.site.checkedAt).toLocaleTimeString()}`}
@@ -80,12 +107,16 @@ function Chat() {
           {apps.error ? apps.error.message : apps.isPending ? "Loading…" : filter ? "No matching apps" : "No apps yet"}
         </p>}
       </nav>
-      {session?.bouncerEnabled && <Connections />}
+      {canWrite && user?.appAdmin && !user.orgId && <OrganizationSetup />}
+      {canWrite && session?.bouncerEnabled && <Connections />}
       {session?.user && <div className="mt-2 flex items-center gap-3 border-t border-white/8 px-2 pt-4 pb-1 text-sm">
         <span className="grid size-8 shrink-0 place-items-center rounded-full bg-orange-200 text-sm font-semibold text-orange-950">
           {session.user.name.slice(0, 1).toUpperCase()}
         </span>
-        <span className="truncate">{session.user.name}</span>
+        <div className="min-w-0">
+          <div className="truncate">{session.user.name}</div>
+          {org && <div className="truncate text-xs text-neutral-400">{org}</div>}
+        </div>
         {session.bouncerEnabled && <a className="icon ml-auto" aria-label="Sign out" href="/auth/logout"><LogOut /></a>}
       </div>}
     </div>
@@ -113,16 +144,30 @@ function Chat() {
             {current.blocker && <span className="truncate text-xs text-neutral-400" title={current.blocker}>
               {current.blocker.split(". ")[0]}
             </span>}
-          </> : <span className="font-medium tracking-tight">{id ? "h8s" : "New app"}</span>}
+          </> : <span className="font-medium tracking-tight">{id || !canWrite ? "h8s" : "New app"}</span>}
           {session?.simulated && <span className="ml-1 rounded-md bg-orange-300/10 px-2 py-1 text-xs text-orange-200">Simulator</span>}
-          <div className="ml-auto flex items-center">
+          <div className="ml-auto flex shrink-0 items-center">
+            {readOnly && user && <span className="flex items-center gap-2 text-sm text-neutral-400"><Eye className="size-4" />View only</span>}
+            {share.isError && <span role="alert" className="text-sm text-orange-200">{share.error.message}</span>}
+            {!readOnly && (current || !id) && (org || shared) && <Button className="row" onClick={toggleSharing}
+              aria-pressed={shared} disabled={share.isPending}
+              title={shared ? "Make private" : `Share with ${org}`}>
+              {shared ? <Users /> : <Lock />}
+              <span className="max-w-36 truncate">{shared ? (id ? "Shared" : org) : "Private"}</span>
+            </Button>}
             {archive.isError && <span role="alert" className="text-sm text-orange-200">{archive.error.message}</span>}
-            {current && <Button className="icon" aria-label="Archive app" title="Archive app without stopping workloads"
+            {current && !readOnly && <Button className="icon" aria-label="Archive app" title="Archive app without stopping workloads"
               disabled={archive.isPending} onClick={() => archive.mutate(current.id)}><Archive /></Button>}
-            <Button className={collapsed ? "icon" : "icon md:hidden"} aria-label="Add app" onClick={() => select()}><Plus /></Button>
+            {canWrite && <Button className={collapsed ? "icon" : "icon md:hidden"} aria-label="Add app" onClick={() => select()}><Plus /></Button>}
           </div>
         </header>
-        <Conversation key={id ?? draft} id={id} cursor={current?.cursor} appName={current?.name} onCreated={select} />
+        {!user || (id && apps.isPending) || (!canWrite && !current) ?
+          <div className="m-auto px-6 text-center text-neutral-400">
+            {error?.message ?? apps.error?.message ?? (apps.isPending ? "Loading…" : "No shared applications yet")}
+          </div> :
+          <Conversation key={JSON.stringify([user.sub, user.orgId, id ?? draft, readOnly])} id={id}
+            cursor={current && `${current.cursor}/${current.updatedAt}`} appName={current?.name}
+            readOnly={readOnly} shareWith={shareWith} orgName={org} onCreated={select} />}
       </main>
     </div>
   );

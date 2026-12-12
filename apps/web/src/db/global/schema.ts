@@ -76,6 +76,7 @@ export const auditLog = sqliteTable("h8s_audit_log", {
 });
 
 export const threads = sqliteTable("h8s_threads", {
+  sharedOrgId: text("shared_org_id"),
   parentId: text("parent_id"),
   app: text("app", { mode: "json" }).$type<AppConfig>(),
   id: text("id").primaryKey(),

@@ -31,7 +31,7 @@ export function settingPatch(args: unknown) {
 export type AppSettings = z.infer<typeof appSettings>;
 export type Site = { origin: string; icon: string | null; status: number | null; checkedAt: number };
 export type AppConfig = AppSettings & { site?: Site; source?: Source; archived?: boolean; monitoring?: boolean };
-export type Application = { id: string; cursor?: number; revision?: string; name: string; site?: Site; monitoring?: boolean; blocker?: string; updatedAt: number };
+export type Application = { id: string; readOnly: boolean; shared: boolean; cursor?: number; revision?: string; name: string; site?: Site; monitoring?: boolean; blocker?: string; updatedAt: number };
 
 export const monitorInterval = 5 * 60 * 1000;
 

@@ -29,10 +29,12 @@ function Reply() {
 
 const convertMessage = (message: ChatMessage) => message;
 
-export function Conversation({ id, cursor, appName, onCreated }: { id?: string; cursor?: number; appName?: string; onCreated: (id: string) => void }) {
+export function Conversation({ id, cursor, appName, readOnly, shareWith, orgName, onCreated }: {
+  id?: string; cursor?: string; appName?: string; readOnly: boolean; shareWith?: string; orgName?: string; onCreated: (id: string) => void;
+}) {
   const client = useQueryClient();
   const [frame, setFrame] = useState<ChatFrame>(() =>
-    client.getQueryData<ChatFrame>(["conversation", id]) ?? { messages: [], running: false });
+    (readOnly ? undefined : client.getQueryData<ChatFrame>(["conversation", id])) ?? { messages: [], running: false });
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(!!id);
   const [sending, setSending] = useState(false);
@@ -57,7 +59,7 @@ export function Conversation({ id, cursor, appName, onCreated }: { id?: string; 
       if (controller.signal.aborted) return;
       setLoading(false);
       setFrame(update);
-      if (!update.running) {
+      if (!update.running && !readOnly) {
         client.setQueryData(["conversation", id], update);
         void client.invalidateQueries({ queryKey: ["apps"] });
       }
@@ -67,15 +69,15 @@ export function Conversation({ id, cursor, appName, onCreated }: { id?: string; 
       setFrame((prev) => ({ ...prev, running: false, error: error.message }));
     });
     return () => controller.abort();
-  }, [client, id, revision]);
+  }, [client, id, revision, readOnly]);
 
   async function send(prompt: string) {
-    if (!prompt.trim() || sending || frame.running || loading) return;
+    if (readOnly || !prompt.trim() || sending || frame.running || loading) return;
     setSending(true);
     setRetry("");
     setFrame({ running: true, messages: [...frame.messages, { id: "pending", role: "user", content: prompt }] });
     try {
-      const result = await post({ type: "send", prompt, id });
+      const result = await post({ type: "send", prompt, id, shareWith });
       void client.invalidateQueries({ queryKey: ["apps"] });
       if (!mounted.current) return;
       if (!id) {
@@ -95,10 +97,10 @@ export function Conversation({ id, cursor, appName, onCreated }: { id?: string; 
   }
   const runtime = useExternalStoreRuntime({
     messages: frame.messages, convertMessage, isRunning: frame.running,
-    isDisabled: loading,
+    isDisabled: readOnly || loading,
     onNew: async ({ content }) => send(content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n")),
     onCancel: async () => {
-      if (!id || sending) return;
+      if (readOnly || !id || sending) return;
       try {
         await post({ type: "stop", id });
         setRevision((n) => n + 1);
@@ -124,16 +126,17 @@ export function Conversation({ id, cursor, appName, onCreated }: { id?: string; 
           <Layers3 className="mx-auto mb-5 size-10 text-orange-400" />
           <h1 className="text-3xl font-medium tracking-tight sm:text-4xl">What are we setting up?</h1>
           <p className="mt-3 text-sm text-neutral-400 sm:text-base">Start with an app name, a website, or a Git repository.</p>
+          {shareWith && <p className="mt-2 text-sm text-neutral-400">Everyone in {orgName} can read this chat.</p>}
         </div> : <Thread.ScrollToBottom aria-label="Jump to latest" className="icon absolute -top-11 left-1/2 -translate-x-1/2 rounded-full border border-white/10 bg-neutral-800 disabled:hidden"><ArrowDown /></Thread.ScrollToBottom>}
         {frame.error && <div role="alert" className="mb-3 flex items-center gap-2 text-sm text-orange-200">{frame.error}
           <Button className="underline" onClick={() => retry ? send(retry) : setRevision((n) => n + 1)}>{retry ? "Retry" : "Reload"}</Button>
         </div>}
-        <Composer.Root className="flex items-end gap-2 rounded-[28px] border border-white/10 bg-[#2b2c2e] p-2 shadow-xl shadow-black/10 transition-colors focus-within:border-white/25">
+        {!readOnly && <Composer.Root className="flex items-end gap-2 rounded-[28px] border border-white/10 bg-[#2b2c2e] p-2 shadow-xl shadow-black/10 transition-colors focus-within:border-white/25">
           <Composer.Input aria-label="Message h8s" maxLength={16000} rows={1} maxRows={9} autoFocus placeholder={id ? `Message ${appName ?? "h8s"}…` : "Describe your app…"}
             className="min-w-0 flex-1 resize-none px-3 py-2.5 leading-6 outline-none placeholder:text-neutral-400" />
           {frame.running ? <Composer.Cancel disabled={sending} aria-label="Stop response" className="send"><Square className="size-4 fill-current" /></Composer.Cancel> :
             <Composer.Send aria-label="Send message" className="send"><ArrowUp className="size-5" strokeWidth={2.5} /></Composer.Send>}
-        </Composer.Root>
+        </Composer.Root>}
       </div>
     </Thread.Root>
   </AssistantRuntimeProvider>;

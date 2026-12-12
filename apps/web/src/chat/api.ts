@@ -4,6 +4,7 @@ import type { Application } from "../apps/model";
 async function request(path: string, init?: RequestInit) {
   const response = await fetch("/api/threads" + path, init);
   if (response.status === 401) throw new Error("Session expired. Reload to sign in.");
+  if (response.status === 403) throw new Error("You don’t have permission to do that.");
   if (response.status === 404) throw new Error("Conversation not found.");
   if (!response.ok) throw new Error("Could not reach the operator. Please try again.");
   return response;
@@ -13,7 +14,7 @@ export async function listApps(): Promise<Application[]> {
   return (await request("")).json();
 }
 
-export async function post(action: { type: "send"; prompt: string; id?: string } | { type: "stop" | "archive"; id: string }) {
+export async function post(action: { type: "send"; prompt: string; id?: string; shareWith?: string } | { type: "stop" | "archive"; id: string } | { type: "share"; id: string; shareWith: string | null }) {
   const response = await request("", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(action),
   });

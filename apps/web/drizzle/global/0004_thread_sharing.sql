@@ -1,0 +1,1 @@
+ALTER TABLE `h8s_threads` ADD `shared_org_id` text;

@@ -1,14 +1,13 @@
 import type { Env } from "../env";
-import { getAuthUser } from "../lib/bouncer";
+import type { AuthUser } from "../lib/bouncer";
 import { providers } from "../connections/oauth";
 
-export async function handleConnections(request: Request, env: Env) {
+export async function handleConnections(request: Request, env: Env, user: AuthUser) {
   const url = new URL(request.url);
-  const { user } = await getAuthUser(request, env);
   const headers = { "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer" };
   const fail = (status: number) => new Response(null, { status, headers });
   const redirect = (location: string) => new Response(null, { status: 303, headers: { ...headers, Location: location } });
-  if (!user || user.provider !== "bouncer" || url.origin !== "https://h8s.semistrict.com") return fail(403);
+  if (!user.canWrite || user.provider !== "bouncer" || url.origin !== "https://h8s.semistrict.com") return fail(403);
   const connections = env.CONNECTIONS.getByName(user.sub);
   if (url.pathname === "/api/connections" && request.method === "GET") {
     return Response.json(await connections.status(), { headers });
