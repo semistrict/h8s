@@ -11,22 +11,26 @@ export interface AuthUser {
 }
 
 export function createBouncerClient(request: Request, env: Env): BouncerClient | null {
-  const seed = env.BOUNCER_ORIGIN_KEY_SEED?.trim();
-  if (!seed) return null;
-
   const url = new URL(request.url);
   const isLocal = url.hostname === "localhost" || url.hostname === "127.0.0.1";
+
+  const seed = env.BOUNCER_ORIGIN_KEY_SEED?.trim();
+  if (!seed) {
+    if (isLocal) return null;
+    throw new Error("Bouncer is required outside local development");
+  }
 
   return new BouncerClient({
     issuer: env.BOUNCER_ISSUER || "https://bouncer.semistrict.com",
     origin: url.origin,
     privateApp: isLocal,
+    waitlist: !isLocal,
     originKey: { seed },
     cache: sharedCache,
     name: "hallucin8s (h8s)",
     defaultRole: "operator",
     roles: {
-      admin: ["cluster:deploy", "skills:write", "regions:manage"],
+      admin: ["cluster:deploy", "regions:manage"],
       operator: ["cluster:deploy", "cluster:read"],
     },
     requestName: true,
@@ -39,10 +43,30 @@ export function createBouncerClient(request: Request, env: Env): BouncerClient |
   });
 }
 
-export async function handleBouncerRequest(request: Request, env: Env): Promise<Response | null> {
+export async function withBouncer(request: Request, env: Env, next: () => Promise<Response>): Promise<Response> {
   const client = createBouncerClient(request, env);
-  if (!client) return null;
-  return client.handleRequest(request);
+  if (!client) return next();
+
+  const handled = await client.handleRequest(request);
+  if (handled) return handled;
+
+  const session = await client.getSession(request);
+  let response: Response;
+  if (session.user && !session.user.waitlisted) {
+    response = await next();
+  } else {
+    const url = new URL(request.url);
+    const page = request.method === "GET" && (url.pathname === "/" || url.pathname === "/skills");
+    if (page && !url.searchParams.has("bouncer_error")) {
+      const login = new URL("/auth/login", url);
+      login.searchParams.set("return_to", url.pathname + url.search);
+      response = new Response(null, { status: 302, headers: { Location: login.href } });
+    } else {
+      response = new Response("Sign in with Bouncer to continue.", { status: 401 });
+    }
+  }
+  for (const cookie of session.setCookie) response.headers.append("Set-Cookie", cookie);
+  return response;
 }
 
 export async function getAuthUser(request: Request, env: Env): Promise<{

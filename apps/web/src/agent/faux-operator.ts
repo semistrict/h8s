@@ -340,7 +340,30 @@ function handleGlobalTurn(
     return fauxAssistantMessage(fauxText(`Evaluated regional failover for ${impaired}.`));
   }
 
-  return fauxAssistantMessage(fauxText(`GlobalAgent acknowledged: ${rawPrompt.slice(0, 120)}`));
+  if (/\b(skill[s]?|canary|failover|rollout|crashloop)\b/i.test(rawPrompt)) {
+    if (!called.has("list_skills")) return toolTurn([fauxToolCall("list_skills", {})]);
+    const skills = parseJsonSafe<Array<{ scope: string; name: string; description: string }>>(resultByName("list_skills"));
+    if (!Array.isArray(skills)) return fauxAssistantMessage(fauxText("I couldn't read the skills repository."));
+    const query = rawPrompt.toLowerCase().replace(/\s+/g, "-");
+    const match = skills.find((s) => query.includes(s.name)) ??
+      skills.find((s) => s.name.split("-").some((word) => word.length >= 5 && query.includes(word)));
+    if (match) {
+      if (!called.has("load_skill")) return toolTurn([fauxToolCall("load_skill", { scope: match.scope, name: match.name })]);
+      const skill = parseJsonSafe<{ markdown: string }>(resultByName("load_skill"));
+      return fauxAssistantMessage(fauxText(skill?.markdown?.replace(/^---[\s\S]+?\n---\s*/, "") || "I couldn't load that skill."));
+    }
+    return fauxAssistantMessage(fauxText(`There are **${skills.length} operator skills** in Git.\n\n` +
+      skills.map((s) => `- **${s.name}** — ${s.description}`).join("\n")));
+  }
+  if (/\b(region[s]?|cluster|nodes?|health|status|traffic)\b/i.test(rawPrompt)) {
+    if (!called.has("list_regions")) return toolTurn([fauxToolCall("list_regions", {})]);
+    const regions = parseJsonSafe<Array<{ regionId: string; status: string; connectedNodes: number }>>(resultByName("list_regions"));
+    if (!Array.isArray(regions)) return fauxAssistantMessage(fauxText("I couldn't read the region list."));
+    return fauxAssistantMessage(fauxText(regions.length ?
+      regions.map((r) => `- **${r.regionId}** — ${r.status}, ${r.connectedNodes} connected nodes`).join("\n") :
+      "No regions are registered yet. The simulator can still show you the rollout and failover skills."));
+  }
+  return fauxAssistantMessage(fauxText("I'm running in simulation mode. I can list regions, show available skills, or walk you through a canary rollout. A live model is required for open-ended requests."));
 }
 
 function handleRegionalTurn(

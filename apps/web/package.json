@@ -11,6 +11,9 @@
     "db:generate": "drizzle-kit generate --config=drizzle/global.config.ts && drizzle-kit generate --config=drizzle/region.config.ts"
   },
   "dependencies": {
+    "@assistant-ui/react": "^0.15.40",
+    "@assistant-ui/react-markdown": "^0.14.27",
+    "@base-ui/react": "^1.9.0",
     "@bouncer/client": "^0.13.0",
     "@earendil-works/chord": "^1.10.0",
     "@earendil-works/pi-ai": "^1.10.0",

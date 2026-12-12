@@ -1,11 +1,4 @@
 import type { SkillDocument, SkillScope } from "@h8s/protocol";
-import cloudAwsEc2Md from "../../../../skills/cloud/aws-ec2/SKILL.md?raw";
-import cloudGcpComputeMd from "../../../../skills/cloud/gcp-compute/SKILL.md?raw";
-import cloudRewindVmMd from "../../../../skills/cloud/rewind-vm/SKILL.md?raw";
-import globalFailoverMd from "../../../../skills/global/multi-cloud-failover/SKILL.md?raw";
-import globalRolloutMd from "../../../../skills/global/multi-region-rollout/SKILL.md?raw";
-import regionalCanaryMd from "../../../../skills/regional/canary-rollout/SKILL.md?raw";
-import regionalCrashloopMd from "../../../../skills/regional/crashloop-triage/SKILL.md?raw";
 
 export function parseSkillMarkdown(raw: string, fallbackScope: SkillScope): SkillDocument {
   const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
@@ -49,16 +42,4 @@ export function parseSkillMarkdown(raw: string, fallbackScope: SkillScope): Skil
     markdown: raw,
     updatedAt: Date.now(),
   };
-}
-
-export function getBuiltinSkills(): SkillDocument[] {
-  return [
-    parseSkillMarkdown(globalRolloutMd, "global"),
-    parseSkillMarkdown(globalFailoverMd, "global"),
-    parseSkillMarkdown(regionalCanaryMd, "regional"),
-    parseSkillMarkdown(regionalCrashloopMd, "regional"),
-    parseSkillMarkdown(cloudAwsEc2Md, "cloud"),
-    parseSkillMarkdown(cloudGcpComputeMd, "cloud"),
-    parseSkillMarkdown(cloudRewindVmMd, "cloud"),
-  ];
 }

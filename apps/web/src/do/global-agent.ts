@@ -13,7 +13,9 @@ import type {
   SkillDocument,
   SkillScope,
 } from "@h8s/protocol";
-import { defineTool } from "@earendil-works/pi-durable";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { threadStream } from "../agent/thread-stream";
+import { defineTool, type ConversationId } from "@earendil-works/pi-durable";
 import { desc, eq } from "drizzle-orm";
 import { drizzle, type DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
@@ -21,7 +23,7 @@ import migrations from "../../drizzle/global/migrations.js";
 import { openPiAgentRuntime, type AgentRuntime } from "../agent/pi-harness";
 import * as schema from "../db/global/schema";
 import type { Env } from "../env";
-import { getBuiltinSkills, parseSkillMarkdown } from "../skills/builtin";
+import { SkillRepository } from "../skills/repository";
 
 function jsonResult(value: unknown) {
   return { output: [{ type: "text" as const, text: JSON.stringify(value) }] };
@@ -34,6 +36,7 @@ function jsonResult(value: unknown) {
  * thin Drizzle SQLite + Workers RPC tools.
  */
 export class GlobalAgentDO extends DurableObject<Env> {
+  private readonly skills = new SkillRepository();
   private db: DrizzleSqliteDODatabase<typeof schema>;
   private runtimePromise: Promise<AgentRuntime> | null = null;
 
@@ -53,23 +56,6 @@ export class GlobalAgentDO extends DurableObject<Env> {
       .values({ id: 1, clusterId: "default", intentVersion: 0, updatedAt: now })
       .onConflictDoNothing()
       .run();
-
-    for (const skill of getBuiltinSkills()) {
-      const id = `${skill.scope}:${skill.name}`;
-      this.db
-        .insert(schema.skills)
-        .values({
-          id,
-          name: skill.name,
-          scope: skill.scope,
-          description: skill.description,
-          triggersJson: JSON.stringify(skill.triggers),
-          markdown: skill.markdown,
-          updatedAt: now,
-        })
-        .onConflictDoNothing()
-        .run();
-    }
   }
 
   private recordAudit(
@@ -126,9 +112,11 @@ export class GlobalAgentDO extends DurableObject<Env> {
   private async createRuntime(): Promise<AgentRuntime> {
     const systemPrompt = [
       "You are the global control-plane agent for hallucin8s (h8s), coordinating multi-region, multi-cloud infrastructure.",
-      "There are NO hardcoded controllers. Always load the appropriate Markdown skill via `list_skills` / `load_skill` before acting.",
+      "For questions about apps, services, or deployments, call list_apps and answer using the current data. Distinguish observed workloads from routes and historical rollouts. This inventory covers only h8s.",
+      "For read-only questions, use only read tools. Never invent resources or infer workloads from skill examples. Answer concisely.",
+      "Before making changes, load the appropriate Markdown skill via list_skills / load_skill. Only make changes when explicitly requested.",
       "Coordinate regions purely by messaging their `RegionAgentDO` via `tell_region` (Workers RPC).",
-      "Always persist rollout progress via `save_rollout` and explain your actions via `record_audit`.",
+      "During a rollout persist progress via `save_rollout` and explain your actions via `record_audit`.",
     ].join("\n");
 
     const tools = [
@@ -157,6 +145,37 @@ export class GlobalAgentDO extends DurableObject<Env> {
         execute: async (args) => {
           const { scope, name } = args as { scope: SkillScope; name: string };
           return jsonResult((await this.getSkill(scope, name)) ?? { error: `Skill ${scope}/${name} not found` });
+        },
+      }),
+      defineTool({
+        name: "list_apps",
+        description: "List h8s apps by service, including workloads on nodes, traffic routes and rollout records.",
+        replay: "safe",
+        parameters: { type: "object", properties: {} },
+        execute: async () => {
+          const regions = this.db.select().from(schema.regions).all();
+          const observations = await Promise.all(regions.map(async ({ regionId, locationHint }) => {
+            try {
+              const { nodes, routes } = await this.getRegionStub(regionId, locationHint).getSnapshot();
+              return {
+                regionId,
+                workloads: nodes.flatMap((node) => node.workloads.map(({ service, version, status }) => ({
+                  service, version, status, nodeId: node.nodeId, nodeStatus: node.status,
+                }))),
+                routes: routes.map(({ service, version, weight }) => ({ service, version, weight })),
+              };
+            } catch {
+              return { regionId, unavailable: true };
+            }
+          }));
+          const { service, candidateVersion, status, updatedAt } = schema.globalRollouts;
+          const rollouts = this.db.select({ service, candidateVersion, status, updatedAt })
+            .from(schema.globalRollouts).orderBy(desc(updatedAt)).all();
+          const latest = new Map<string, typeof rollouts[number]>();
+          for (const row of rollouts) if (!latest.has(row.service)) latest.set(row.service, row);
+          const routes = (await this.getGlobalRoutes()).map(({ service, version, regionId, weight }) =>
+            ({ service, version, regionId, weight }));
+          return jsonResult({ regions: observations, routes, latestRollouts: [...latest.values()] });
         },
       }),
       defineTool({
@@ -422,11 +441,51 @@ export class GlobalAgentDO extends DurableObject<Env> {
   }
 
   /** Freeform chat / operator command directly into the GlobalAgent Pi Durable Harness. */
-  async sendOperatorPrompt(prompt: string, actor = "operator"): Promise<{ reply: string; usedLlm: boolean }> {
-    this.recordAudit("global", null, actor, null, "operator.prompt", prompt);
-    const runtime = await this.getRuntime();
-    const reply = await runtime.submitAndWait(prompt);
-    return { reply, usedLlm: runtime.isRealLlm };
+  listThreads(owner: string) {
+    const { id, title, updatedAt } = schema.threads;
+    return this.db.select({ id, title, updatedAt }).from(schema.threads)
+      .where(eq(schema.threads.owner, owner)).orderBy(desc(updatedAt)).all();
+  }
+
+  private async ownedConversation(owner: string, id: string) {
+    const row = this.db.select().from(schema.threads).where(eq(schema.threads.id, id)).get();
+    if (!row || row.owner !== owner) return null;
+    const { harness } = await this.getRuntime();
+    harness.resume();
+    return harness.conversation(row.conversation as ConversationId, BACKGROUND_CONTEXT);
+  }
+
+  async readThread(owner: string, id: string) {
+    const conversation = await this.ownedConversation(owner, id);
+    if (!conversation) return null;
+    return threadStream(conversation);
+  }
+
+  async stopThread(owner: string, id: string) {
+    const conversation = await this.ownedConversation(owner, id);
+    if (!conversation) return false;
+    await conversation.abort(BACKGROUND_CONTEXT);
+    return true;
+  }
+
+  async promptThread(owner: string, id: string | undefined, prompt: string) {
+    const { harness, modelRef } = await this.getRuntime();
+    const conversation = id ? await this.ownedConversation(owner, id) :
+      await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: modelRef } }, BACKGROUND_CONTEXT);
+    if (!conversation) return null;
+    if (id) await conversation.configure({ model: modelRef }, BACKGROUND_CONTEXT);
+    const submission = await conversation.submit({ type: "input", content: prompt, whenBusy: "reject" }, BACKGROUND_CONTEXT);
+    // Keep the initiating request alive while the browser attaches its separate stream.
+    this.ctx.waitUntil(submission.wait(BACKGROUND_CONTEXT));
+    const updatedAt = Date.now();
+    if (id) {
+      this.db.update(schema.threads).set({ updatedAt }).where(eq(schema.threads.id, id)).run();
+    } else {
+      id = crypto.randomUUID();
+      const title = prompt.replace(/\s+/g, " ").slice(0, 72);
+      this.db.insert(schema.threads).values({ id, owner, conversation: conversation.id, title, updatedAt }).run();
+    }
+    return { id };
   }
 
   /** Submits a deploy request straight to the GlobalAgent Pi Durable Harness (zero hardcoded wave logic). */
@@ -563,47 +622,12 @@ export class GlobalAgentDO extends DurableObject<Env> {
   }
 
   async getSkill(scope: SkillScope, name: string): Promise<SkillDocument | null> {
-    const row = this.db
-      .select()
-      .from(schema.skills)
-      .where(eq(schema.skills.id, `${scope}:${name}`))
-      .get();
-    return row ? this.mapSkill(row) : null;
+    const skills = await this.listSkills();
+    return skills.find((skill) => skill.scope === scope && skill.name === name) ?? null;
   }
 
   async listSkills(): Promise<SkillDocument[]> {
-    return this.db.select().from(schema.skills).all().map((r) => this.mapSkill(r));
-  }
-
-  async upsertSkill(scope: SkillScope, name: string, markdown: string, actor = "operator"): Promise<SkillDocument> {
-    const parsed = parseSkillMarkdown(markdown, scope);
-    const id = `${scope}:${name}`;
-    const now = Date.now();
-    this.db
-      .insert(schema.skills)
-      .values({
-        id,
-        name,
-        scope,
-        description: parsed.description,
-        triggersJson: JSON.stringify(parsed.triggers),
-        markdown,
-        updatedAt: now,
-      })
-      .onConflictDoUpdate({
-        target: schema.skills.id,
-        set: {
-          description: parsed.description,
-          triggersJson: JSON.stringify(parsed.triggers),
-          markdown,
-          updatedAt: now,
-        },
-      })
-      .run();
-
-    this.recordAudit("global", null, actor, name, "skill.updated", `Updated Markdown skill ${scope}/${name}`);
-    const row = this.db.select().from(schema.skills).where(eq(schema.skills.id, id)).get()!;
-    return this.mapSkill(row);
+    return this.skills.list(this.env.SKILL_GIT);
   }
 
   async getRegionSnapshot(regionId: string): Promise<RegionalSnapshot> {
@@ -636,7 +660,6 @@ export class GlobalAgentDO extends DurableObject<Env> {
       .orderBy(desc(schema.globalRollouts.createdAt))
       .limit(20)
       .all();
-    const skillRows = this.db.select().from(schema.skills).all();
     const auditRows = this.db
       .select()
       .from(schema.auditLog)
@@ -658,7 +681,7 @@ export class GlobalAgentDO extends DurableObject<Env> {
       intentVersion: meta?.intentVersion ?? 0,
       regions: regionRows.map((r) => this.mapRegion(r)),
       rollouts: rolloutRows.map((r) => this.mapRollout(r)),
-      skills: skillRows.map((r) => this.mapSkill(r)),
+      skills: await this.listSkills(),
       audit: auditRows.map((a): AuditEntry => ({
         id: a.id,
         scope: a.scope as SkillScope,
@@ -710,17 +733,6 @@ export class GlobalAgentDO extends DurableObject<Env> {
       regionStatuses: JSON.parse(r.regionStatusesJson) as GlobalRolloutRecord["regionStatuses"],
       diagnosis: r.diagnosis,
       createdAt: r.createdAt,
-      updatedAt: r.updatedAt,
-    };
-  }
-
-  private mapSkill(r: typeof schema.skills.$inferSelect): SkillDocument {
-    return {
-      name: r.name,
-      scope: r.scope as SkillScope,
-      description: r.description,
-      triggers: JSON.parse(r.triggersJson) as string[],
-      markdown: r.markdown,
       updatedAt: r.updatedAt,
     };
   }

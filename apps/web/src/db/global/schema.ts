@@ -73,3 +73,11 @@ export const auditLog = sqliteTable("h8s_audit_log", {
   detail: text("detail").notNull(),
   createdAt: integer("created_at").notNull(),
 });
+
+export const threads = sqliteTable("h8s_threads", {
+  id: text("id").primaryKey(),
+  owner: text("owner").notNull(),
+  conversation: integer("conversation").notNull().unique(),
+  title: text("title").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});

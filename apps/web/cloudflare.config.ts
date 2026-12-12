@@ -1,7 +1,8 @@
 import { bindings, defineConfig, defineWorker, exports } from "@cloudflare/config";
 
-const worker = defineWorker({
+const worker = (live: boolean) => defineWorker({
   name: "hallucin8s",
+  domains: ["h8s.semistrict.com"],
   entrypoint: "./src/server.ts",
   compatibilityDate: "2026-12-01",
   compatibilityFlags: ["nodejs_compat"],
@@ -10,6 +11,10 @@ const worker = defineWorker({
     RegionAgentDO: exports.durableObject({ storage: "sqlite" }),
   },
   env: {
+    ...(live ? {
+      AI: bindings.ai({ dev: { remote: true } }),
+      SKILL_GIT: bindings.artifacts({ namespace: "h8s", dev: { remote: true } }),
+    } : {}),
     GLOBAL_AGENT: bindings.durableObject({
       worker: "hallucin8s",
       exportName: "GlobalAgentDO",
@@ -18,18 +23,13 @@ const worker = defineWorker({
       worker: "hallucin8s",
       exportName: "RegionAgentDO",
     }),
-    H8S_LLM_PROVIDER: bindings.text("auto"),
-    H8S_LLM_MODEL: bindings.text("claude-sonnet-4-5"),
+    H8S_LLM_PROVIDER: bindings.text(live ? "workers-ai" : "auto"),
     BOUNCER_ISSUER: bindings.text("https://bouncer.semistrict.com"),
-    ANTHROPIC_API_KEY: bindings.secret(),
-    OPENAI_API_KEY: bindings.secret(),
-    GEMINI_API_KEY: bindings.secret(),
-    AWS_ACCESS_KEY_ID: bindings.secret(),
-    AWS_SECRET_ACCESS_KEY: bindings.secret(),
-    GCP_SERVICE_ACCOUNT_JSON: bindings.secret(),
     REWIND_BRIDGE_URL: bindings.text(""),
     BOUNCER_ORIGIN_KEY_SEED: bindings.secret(),
   },
 });
 
-export default defineConfig({ worker });
+export default defineConfig(({ mode }) => ({
+  worker: worker(mode === "production" || process.env.H8S_LIVE_AI === "1"),
+}));

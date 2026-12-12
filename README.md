@@ -23,7 +23,7 @@
 
 ```text
           UI: TanStack Start + React 19 + React Compiler (Cloudflare Worker)
-          • Bouncer ML-DSA-65 OIDC auth • Live Pi Durable transcript • Skill editor
+          • Bouncer ML-DSA-65 OIDC auth • Threaded operator chat • Git-backed skills
           • Calls Durable Objects exclusively via typed Workers RPC
                                          │
                                     Workers RPC
@@ -56,7 +56,7 @@ See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full design details.
 - **Cloudflare Workers & CLI**: Configured with the new **`cf` CLI** ([`apps/web/cloudflare.config.ts`](./apps/web/cloudflare.config.ts))—no `wrangler.jsonc`. All Worker ↔ DO and DO ↔ DO calls use **Workers RPC**.
 - **Durable Object Storage**: SQLite-backed Durable Objects managed with **Drizzle ORM (`drizzle-orm/durable-sqlite`)** and **Drizzle Kit** migrations (`h8s_*` tables), coexisting with **`@earendil-works/pi-durable`** (`pi_*` tables) for crash-safe transcripts and tool checkpoints.
 - **UI**: **TanStack Start + React 19 + React Compiler** (`@rolldown/plugin-babel` + `reactCompilerPreset()`) on **Vite 8** and **Tailwind CSS v4**.
-- **Auth**: [**Bouncer**](https://bouncer.semistrict.com) (`@bouncer/client`) post-quantum (`ML-DSA-65`) OIDC login (automatically uses a local dev operator when `BOUNCER_ORIGIN_KEY_SEED` is unset).
+- **Auth**: [**Bouncer**](https://bouncer.semistrict.com) (`@bouncer/client`) post-quantum (`ML-DSA-65`) OIDC login (uses a local dev operator only on localhost or 127.0.0.1 when `BOUNCER_ORIGIN_KEY_SEED` is unset).
 - **Node Daemon**: Static **Rust** binaries (`h8s-node`, `demo-app`, cross-compiled to `aarch64-unknown-linux-musl`) with process supervision, per-workload log ring buffers, and a built-in GCD-weighted HTTP canary reverse proxy.
 - **Simulation Harness**: 5-VM deterministic Linux cluster on Apple Silicon HVF via Rewind VM (`test/rewind/run_canary_sim.py`).
 
@@ -104,6 +104,20 @@ This boots 5 real Linux VMs (`proxy`, `us-east-1`, `us-east-2`, `eu-west-1`, `tr
 
 ---
 
+## Operator chat
+
+Open the site and sign in with Bouncer. Each chat belongs to the signed-in operator and has its own Pi Durable conversation. The cluster is shared. Use **New chat** to start a separate conversation or search the sidebar by title. Replies stream from the conversation watch, and reopening a thread reconnects to an active response.
+
+Hosted chat uses GLM-4.7-Flash via the Workers AI binding. Ask “What apps do we have?” to inspect workloads, routes, and rollout history for the h8s cluster. This does not enumerate unrelated resources in the Cloudflare account. Existing chats use the configured model on the next turn.
+
+Local development and Rewind default to the deterministic simulator without provider keys. Use `H8S_LIVE_AI=1 pnpm dev` to test against Workers AI and the hosted Git repository. Live requests count toward the Cloudflare account's usage.
+
+## Operator skills
+
+Production reads the `main` branch of the Cloudflare Artifacts repository `h8s/skills` through the `SKILL_GIT` binding. The repository root contains `global/`, `regional/` and `cloud/`. Each skill lives at `<scope>/<name>/SKILL.md` with matching frontmatter. Push changes to that repository to publish them. The next lookup resolves the current commit and reuses parsed skills only for that commit.
+
+Local development and Rewind use the checked-out `skills/` directory for offline runs. Changes there do not update production. Existing SQLite skill overrides are ignored.
+
 ## Configuration
 
 Set secrets in `.dev.vars` locally or via `cf` secrets in production:
@@ -113,12 +127,12 @@ Set secrets in `.dev.vars` locally or via `cf` secrets in production:
 | `ANTHROPIC_API_KEY` | Enables live multi-turn Pi Durable turns on Anthropic (`@earendil-works/pi-ai`) |
 | `OPENAI_API_KEY` | Enables live multi-turn Pi Durable turns on OpenAI |
 | `GEMINI_API_KEY` | Enables live multi-turn Pi Durable turns on Google Gemini |
-| `H8S_LLM_PROVIDER` / `H8S_LLM_MODEL` | Optional provider (`auto`, `anthropic`, `openai`, `google`) and model override |
+| `H8S_LLM_PROVIDER` / `H8S_LLM_MODEL` | Optional provider (`workers-ai`, `auto`, `anthropic`, `openai`, `google`) and model override |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | Enables raw SigV4 `aws_ec2_call` inside `RegionAgentDO` |
 | `GCP_SERVICE_ACCOUNT_JSON` | Enables raw RS256 OAuth2 `gcp_compute_call` inside `RegionAgentDO` |
-| `BOUNCER_ORIGIN_KEY_SEED` | Enables [Bouncer](https://bouncer.semistrict.com) post-quantum OIDC login on the UI |
+| `BOUNCER_ORIGIN_KEY_SEED` | Required outside loopback for Bouncer login across chat, bridge and node WebSockets |
 
-When no LLM API key is configured, Pi Durable automatically runs against `@earendil-works/pi-ai`'s `fauxProvider` so local development and deterministic Rewind CI runs exercise the exact same `Harness` and `defineTool` pipeline at zero token cost.
+When using `auto` without a model key, Pi Durable automatically runs against `@earendil-works/pi-ai`'s `fauxProvider` so local development and deterministic Rewind CI runs exercise the exact same `Harness` and `defineTool` pipeline at zero token cost.
 
 ---
 
@@ -148,7 +162,7 @@ h8s/
 │           ├── db/            # Drizzle schemas for GlobalAgentDO & RegionAgentDO
 │           ├── do/            # GlobalAgentDO & RegionAgentDO (Workers RPC)
 │           ├── lib/           # Bouncer OIDC integration
-│           └── routes/        # Cluster dashboard, live transcript, Markdown skill editor
+│           └── routes/        # Threaded chat and conversation history
 ├── node/                      # Rust Cargo workspace (`h8s-node` + `demo-app`)
 └── test/
     └── rewind/                # Deterministic 5-VM multi-region Mac HVF simulation harness

@@ -1,6 +1,6 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { AgentTranscriptEntry } from "@h8s/protocol";
-import { createModels, fauxProvider, type Message, type ToolResultMessage } from "@earendil-works/pi-ai";
+import { createModels, fauxProvider, type FauxResponseFactory, type Message, type ToolResultMessage } from "@earendil-works/pi-ai";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
@@ -18,6 +18,7 @@ import {
   type DurableObjectSqliteStorage,
 } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import type { Env } from "../env";
+import { workersAIProvider, modelId } from "./workers-ai";
 import { createDeterministicFauxResponder } from "./faux-operator";
 
 export interface AgentRuntime {
@@ -45,6 +46,13 @@ function resolveModels(env: Env, scope: "global" | "regional") {
   });
 
   const preferred = env.H8S_LLM_PROVIDER?.trim() || "auto";
+
+  if (preferred === "workers-ai") {
+    if (!env.AI) throw new Error("Workers AI binding is missing");
+    const provider = workersAIProvider(env.AI);
+    models.setProvider(provider);
+    return { models, modelRef: { provider: provider.id, modelId }, isRealLlm: true };
+  }
 
   if ((preferred === "auto" || preferred === "anthropic") && env.ANTHROPIC_API_KEY?.trim()) {
     models.setProvider(anthropicProvider());
@@ -80,8 +88,12 @@ function resolveModels(env: Env, scope: "global" | "regional") {
     tokensPerSecond: 1_000_000,
   });
   const responder = createDeterministicFauxResponder(scope);
-  // Queue a large pool of dynamic responder steps (each step inspects live TranscriptContext).
-  faux.setResponses(Array.from({ length: 200 }, () => responder));
+  // Long-lived objects serve many independent chats. Replenish each simulated step.
+  const respond: FauxResponseFactory = (...args) => {
+    faux.appendResponses([respond]);
+    return responder(...args);
+  };
+  faux.setResponses(Array(16).fill(respond));
   models.setProvider(faux.provider);
 
   return {

@@ -7,6 +7,8 @@ declare module "*.sql" {
 }
 
 export interface Env {
+  AI?: Ai;
+  SKILL_GIT?: Artifacts;
   GLOBAL_AGENT: DurableObjectNamespace<GlobalAgentDO>;
   REGION_AGENT: DurableObjectNamespace<RegionAgentDO>;
   H8S_LLM_PROVIDER?: string;
@@ -25,6 +27,8 @@ export interface Env {
 declare global {
   namespace Cloudflare {
     interface Env {
+      AI?: Ai;
+      SKILL_GIT?: Artifacts;
       GLOBAL_AGENT: DurableObjectNamespace<GlobalAgentDO>;
       REGION_AGENT: DurableObjectNamespace<RegionAgentDO>;
       H8S_LLM_PROVIDER?: string;

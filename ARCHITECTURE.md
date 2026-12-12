@@ -11,8 +11,8 @@
 ## 1. Two-Tier Durable Object Control Plane (Workers RPC + Drizzle SQLite)
 
 ```text
-           UI: TanStack Start + Solid (Cloudflare Worker)
-           • Live topology, rollout timeline, skill editor
+           UI: TanStack Start + React (Cloudflare Worker)
+           • Threaded chat, streaming responses, Git-backed skills
            • Calls control plane exclusively via Workers RPC
                                      │
                                Workers RPC
@@ -41,7 +41,7 @@
 ### Communication & Storage Conventions
 - **Workers RPC everywhere**: All Worker ↔ DO and DO ↔ DO calls (`UI Worker → GlobalAgent`, `EdgeRouter → GlobalAgent/RegionAgent`, `GlobalAgent ↔ RegionAgent`) use typed **Workers RPC** (`DurableObject` / `WorkerEntrypoint` methods via bindings)—no internal HTTP/JSON fetch glue. HTTP is only used at external boundaries (user ingress, CLI, and outbound node WebSocket upgrade).
 - **Drizzle ORM + Drizzle Kit on SQLite DOs**: `GlobalAgent` and `RegionAgent` each own a typed Drizzle schema (`drizzle-orm/durable-sqlite`) with migrations generated via `drizzle-kit` (`driver: "durable-sqlite"`) and applied in the DO constructor inside `ctx.blockConcurrencyWhile(...)`.
-- **UI**: **TanStack Start + Solid** (`@tanstack/solid-start` + `@cloudflare/vite-plugin`), calling control-plane DOs directly through Workers RPC from server functions (with auxiliary-worker dev support so the UI and control-plane Worker run together locally in one dev loop).
+- **UI** uses TanStack Start, React, assistant-ui, Base UI and Tailwind. The Worker scopes threads to the Bouncer subject. GlobalAgentDO maps each thread to a separate Pi Durable conversation and streams visible messages over Workers RPC.
 
 ### `GlobalAgent` Durable Object
 - Single source of truth for **global intent** (desired services, rollout strategies, regional placement, global policies).

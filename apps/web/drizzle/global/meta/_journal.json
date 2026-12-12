@@ -8,6 +8,13 @@
       "when": 1797059250532,
       "tag": "0000_burly_korvac",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1797085828306,
+      "tag": "0001_chat_threads",
+      "breakpoints": true
     }
   ]
 }

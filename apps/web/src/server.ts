@@ -1,8 +1,9 @@
+import { handleThreads } from "./server/threads";
 import type { DeployRequest, NodeEvent, RegionRegistration } from "@h8s/protocol";
 import { NodeEventSchema } from "@h8s/protocol";
 import handler from "@tanstack/react-start/server-entry";
 import type { Env } from "./env";
-import { handleBouncerRequest } from "./lib/bouncer";
+import { withBouncer } from "./lib/bouncer";
 
 export { GlobalAgentDO, RegionAgentDO } from "./do";
 
@@ -12,32 +13,33 @@ export { GlobalAgentDO, RegionAgentDO } from "./do";
  */
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url);
-
-    // 1. Bouncer post-quantum OIDC endpoints (`/.well-known/bouncer.json`, `/auth/*`).
-    const bouncerResponse = await handleBouncerRequest(request, env);
-    if (bouncerResponse) return bouncerResponse;
-
-    // 2. Outbound WebSocket upgrade from `h8s-node` daemons across AWS/GCP/bare-metal.
-    const wsMatch = url.pathname.match(/^\/ws\/regions\/([^/]+)\/nodes\/([^/]+)$/);
-    if (wsMatch) {
-      const regionId = decodeURIComponent(wsMatch[1]);
-      const nodeId = decodeURIComponent(wsMatch[2]);
-      const stub = env.REGION_AGENT.getByName(regionId);
-      const forwardUrl = new URL(request.url);
-      forwardUrl.searchParams.set("nodeId", nodeId);
-      return stub.fetch(new Request(forwardUrl, request));
-    }
-
-    // 3. Rewind deterministic bridge & CLI HTTP boundary -> translates straight to Workers RPC.
-    if (url.pathname.startsWith("/api/bridge/")) {
-      return handleBridgeApi(request, url, env);
-    }
-
-    // 4. Everything else -> TanStack Start + React Compiler UI.
-    return handler.fetch(request);
+    return withBouncer(request, env, () => routeRequest(request, env));
   },
 };
+
+async function routeRequest(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  if (url.pathname === "/api/threads") return handleThreads(request, env);
+
+  // Outbound WebSocket upgrade from `h8s-node` daemons across AWS/GCP/bare-metal.
+  const wsMatch = url.pathname.match(/^\/ws\/regions\/([^/]+)\/nodes\/([^/]+)$/);
+  if (wsMatch) {
+    const regionId = decodeURIComponent(wsMatch[1]);
+    const nodeId = decodeURIComponent(wsMatch[2]);
+    const stub = env.REGION_AGENT.getByName(regionId);
+    const forwardUrl = new URL(request.url);
+    forwardUrl.searchParams.set("nodeId", nodeId);
+    return stub.fetch(new Request(forwardUrl, request));
+  }
+
+  // Rewind deterministic bridge & CLI HTTP boundary -> translates straight to Workers RPC.
+  if (url.pathname.startsWith("/api/bridge/")) {
+    return handleBridgeApi(request, url, env);
+  }
+
+  // Everything else -> TanStack Start + React Compiler UI.
+  return handler.fetch(request);
+}
 
 async function handleBridgeApi(request: Request, url: URL, env: Env): Promise<Response> {
   try {
