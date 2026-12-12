@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appSettings, deploymentPlan, nextCheck, publicSite } from "./src/apps/model.ts";
+import { appSettings, deploymentPlan, nextCheck, publicSite, settingPatch } from "./src/apps/model.ts";
 
 const settings = { service: "catalog", command: "server", port: 8000, version: "v2" };
 const regions = [
@@ -94,4 +94,11 @@ test("one immutable archive yields only script names and layout, never commands 
   assert.equal(result.migrations, 1);
   assert.doesNotMatch(JSON.stringify(result), /private/);
   assert.throws(() => inspectArchive(zip), /revision/);
+});
+
+
+test("a display name change preserves unrelated settings even with empty provider defaults", () => {
+  const patch = settingPatch({ name: "H8s Check", repository: "", command: null, version: "  " });
+  const previous = { ...settings, repository: "https://github.com/semistrict/h8s" };
+  assert.deepEqual({ ...previous, ...appSettings.parse(patch) }, { ...previous, name: "H8s Check" });
 });

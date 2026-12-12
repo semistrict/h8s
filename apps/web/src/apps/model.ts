@@ -1,8 +1,10 @@
 import type { Source } from "./source";
 import { z } from "zod";
 
+export const appName = z.string().trim().min(1).max(80);
+
 export const appSettings = z.strictObject({
-  name: z.string().trim().min(1).max(80).optional(),
+  name: appName.optional(),
   description: z.string().trim().max(600).optional(),
   service: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,62}$/).optional(),
   repository: z.string().max(512).refine((value) => {
@@ -17,6 +19,14 @@ export const appSettings = z.strictObject({
   targetRegions: z.array(z.string().min(1).max(128)).max(64).optional(),
   strategy: z.enum(["canary", "rolling", "direct"]).optional(),
 });
+
+// Some providers fill omitted optional arguments with empty strings or nulls.
+// Treat those as omissions so an incremental edit cannot erase unrelated settings.
+export function settingPatch(args: unknown) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return args;
+  return Object.fromEntries(Object.entries(args).filter(([, value]) =>
+    value != null && !(typeof value === "string" && !value.trim())));
+}
 
 export type AppSettings = z.infer<typeof appSettings>;
 export type Site = { origin: string; icon: string | null; status: number | null; checkedAt: number };
