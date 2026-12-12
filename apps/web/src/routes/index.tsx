@@ -7,6 +7,7 @@ import {
   getClusterOverviewFn,
   getRegionSnapshotFn,
   registerRegionFn,
+  sendOperatorPromptFn,
 } from "@/server/cluster";
 
 export const Route = createFileRoute("/")({
@@ -42,6 +43,7 @@ function ClusterDashboard() {
   const [command, setCommand] = useState("/app/demo-app");
   const [strategy, setStrategy] = useState<"canary" | "direct">("canary");
   const [prompt, setPrompt] = useState("Roll out canary in wave 0 first; abort globally if logs show errors.");
+  const [agentPrompt, setAgentPrompt] = useState("");
 
   const overviewQuery = useQuery({
     queryKey: ["cluster-overview"],
@@ -73,6 +75,14 @@ function ClusterDashboard() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["cluster-overview"] });
       void queryClient.invalidateQueries({ queryKey: ["region-snapshot"] });
+    },
+  });
+
+  const promptMutation = useMutation({
+    mutationFn: () => sendOperatorPromptFn({ data: agentPrompt }),
+    onSuccess: () => {
+      setAgentPrompt("");
+      void queryClient.invalidateQueries({ queryKey: ["cluster-overview"] });
     },
   });
 
@@ -329,6 +339,59 @@ function ClusterDashboard() {
           ))}
           {overview && overview.rollouts.length === 0 ? (
             <p className="text-sm text-slate-500">No rollouts yet.</p>
+          ) : null}
+        </div>
+      </section>
+
+      {/* Pi Durable Live Agent Transcript */}
+      <section className="space-y-3 rounded-xl border border-slate-800 bg-slate-900/60 p-5">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-300">
+            Pi Durable Agent Transcript (Multi-Turn)
+          </h2>
+          <span className="font-mono text-xs text-slate-500">
+            {overview?.transcript.length ?? 0} messages in DO SQLite (`pi_*`)
+          </span>
+        </div>
+        <div className="flex gap-2">
+          <input
+            value={agentPrompt}
+            onChange={(e) => setAgentPrompt(e.target.value)}
+            placeholder="Talk directly to GlobalAgentDO (e.g., 'List all regions and check if eu-west is healthy')"
+            className="flex-1 rounded-md border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-white"
+          />
+          <button
+            type="button"
+            disabled={promptMutation.isPending || !agentPrompt.trim()}
+            onClick={() => promptMutation.mutate()}
+            className="rounded-md bg-sky-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+          >
+            {promptMutation.isPending ? "Running..." : "Send"}
+          </button>
+        </div>
+        <div className="max-h-72 space-y-2 overflow-y-auto font-mono text-xs">
+          {overview?.transcript.map((entry) => (
+            <div
+              key={entry.id}
+              className="rounded border border-slate-800/80 bg-slate-950/80 px-3 py-2"
+            >
+              <span
+                className={
+                  entry.role === "assistant"
+                    ? "text-amber-300"
+                    : entry.role === "tool"
+                      ? "text-emerald-300"
+                      : "text-sky-300"
+                }
+              >
+                [{entry.role}
+                {entry.toolName ? `:${entry.toolName}` : ""}]
+              </span>{" "}
+              <span className="whitespace-pre-wrap text-slate-200">{entry.text}</span>
+            </div>
+          ))}
+          {overview && overview.transcript.length === 0 ? (
+            <p className="text-slate-500">No Pi Durable conversation turns yet.</p>
           ) : null}
         </div>
       </section>

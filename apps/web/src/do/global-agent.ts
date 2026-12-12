@@ -1,10 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
+  AgentTranscriptEntry,
   AuditEntry,
   ClusterOverview,
   DeployRequest,
   GlobalRolloutRecord,
-  RegionalRolloutDirective,
   RegionalRolloutReport,
   RegionalSnapshot,
   RegionRegistration,
@@ -13,17 +13,29 @@ import type {
   SkillDocument,
   SkillScope,
 } from "@h8s/protocol";
+import { defineTool } from "@earendil-works/pi-durable";
 import { desc, eq } from "drizzle-orm";
 import { drizzle, type DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import migrations from "../../drizzle/global/migrations.js";
-import { ensurePiDurableStorage } from "../agent/skill-engine";
+import { openPiAgentRuntime, type AgentRuntime } from "../agent/pi-harness";
 import * as schema from "../db/global/schema";
 import type { Env } from "../env";
 import { getBuiltinSkills, parseSkillMarkdown } from "../skills/builtin";
 
+function jsonResult(value: unknown) {
+  return { output: [{ type: "text" as const, text: JSON.stringify(value) }] };
+}
+
+/**
+ * Global control-plane Durable Object (`GlobalAgentDO`).
+ * Contains ZERO hardcoded wave rollout or failover business logic: all operational decisions
+ * are made by its multi-turn Pi Durable `Harness` reading layered Markdown skills and calling
+ * thin Drizzle SQLite + Workers RPC tools.
+ */
 export class GlobalAgentDO extends DurableObject<Env> {
   private db: DrizzleSqliteDODatabase<typeof schema>;
+  private runtimePromise: Promise<AgentRuntime> | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -104,10 +116,279 @@ export class GlobalAgentDO extends DurableObject<Env> {
     return this.env.REGION_AGENT.get(id);
   }
 
+  private async getRuntime(): Promise<AgentRuntime> {
+    if (!this.runtimePromise) {
+      this.runtimePromise = this.createRuntime();
+    }
+    return this.runtimePromise;
+  }
+
+  private async createRuntime(): Promise<AgentRuntime> {
+    const systemPrompt = [
+      "You are the global control-plane agent for hallucin8s (h8s), coordinating multi-region, multi-cloud infrastructure.",
+      "There are NO hardcoded controllers. Always load the appropriate Markdown skill via `list_skills` / `load_skill` before acting.",
+      "Coordinate regions purely by messaging their `RegionAgentDO` via `tell_region` (Workers RPC).",
+      "Always persist rollout progress via `save_rollout` and explain your actions via `record_audit`.",
+    ].join("\n");
+
+    const tools = [
+      defineTool({
+        name: "list_skills",
+        description: "List all available Markdown skills across global, regional, and cloud scopes.",
+        replay: "safe",
+        parameters: { type: "object", properties: {} },
+        execute: async () => {
+          const all = await this.listSkills();
+          return jsonResult(all.map((s) => ({ scope: s.scope, name: s.name, description: s.description })));
+        },
+      }),
+      defineTool({
+        name: "load_skill",
+        description: "Load the full Markdown instructions for a skill.",
+        replay: "safe",
+        parameters: {
+          type: "object",
+          properties: {
+            scope: { type: "string", enum: ["global", "regional", "cloud"] },
+            name: { type: "string" },
+          },
+          required: ["scope", "name"],
+        },
+        execute: async (args) => {
+          const { scope, name } = args as { scope: SkillScope; name: string };
+          return jsonResult((await this.getSkill(scope, name)) ?? { error: `Skill ${scope}/${name} not found` });
+        },
+      }),
+      defineTool({
+        name: "list_regions",
+        description: "List all registered regions with provider, node count, traffic weight, and status.",
+        replay: "safe",
+        parameters: { type: "object", properties: {} },
+        execute: async () => {
+          const rows = this.db.select().from(schema.regions).all();
+          return jsonResult(rows.map((r) => this.mapRegion(r)));
+        },
+      }),
+      defineTool({
+        name: "get_region_snapshot",
+        description: "Fetch live nodes, routes, and rollouts from a RegionAgentDO via Workers RPC.",
+        replay: "safe",
+        parameters: {
+          type: "object",
+          properties: { regionId: { type: "string" } },
+          required: ["regionId"],
+        },
+        execute: async (args) => {
+          const { regionId } = args as { regionId: string };
+          return jsonResult(await this.getRegionSnapshot(regionId));
+        },
+      }),
+      defineTool({
+        name: "get_rollout",
+        description: "Read a global rollout record by rolloutId from SQLite.",
+        replay: "safe",
+        parameters: {
+          type: "object",
+          properties: { rolloutId: { type: "string" } },
+          required: ["rolloutId"],
+        },
+        execute: async (args) => {
+          const { rolloutId } = args as { rolloutId: string };
+          const row = this.db
+            .select()
+            .from(schema.globalRollouts)
+            .where(eq(schema.globalRollouts.id, rolloutId))
+            .get();
+          return jsonResult(
+            row
+              ? {
+                  ...this.mapRollout(row),
+                  command: row.command,
+                  args: JSON.parse(row.argsJson),
+                  env: JSON.parse(row.envJson),
+                  port: row.port,
+                }
+              : null,
+          );
+        },
+      }),
+      defineTool({
+        name: "save_rollout",
+        description: "Create or update a global rollout ledger entry in SQLite.",
+        replay: "safe",
+        parameters: { type: "object", properties: {}, additionalProperties: true },
+        execute: async (args) => {
+          const a = args as Record<string, unknown>;
+          const id = String(a.id);
+          const now = Date.now();
+          const existing = this.db
+            .select()
+            .from(schema.globalRollouts)
+            .where(eq(schema.globalRollouts.id, id))
+            .get();
+
+          if (!existing) {
+            this.db
+              .insert(schema.globalRollouts)
+              .values({
+                id,
+                intentVersion: Number(a.intentVersion ?? 1),
+                service: String(a.service ?? "api"),
+                baselineVersion: a.baselineVersion ? String(a.baselineVersion) : null,
+                candidateVersion: String(a.candidateVersion ?? "v1"),
+                command: String(a.command ?? "/app/demo-app"),
+                argsJson: JSON.stringify(a.args ?? []),
+                envJson: JSON.stringify(a.env ?? {}),
+                port: Number(a.port ?? 8081),
+                strategy: String(a.strategy ?? "canary"),
+                phase: String(a.phase ?? "wave-0"),
+                status: String(a.status ?? "in_progress"),
+                canaryRegion: a.canaryRegion ? String(a.canaryRegion) : null,
+                targetRegionsJson: JSON.stringify(a.targetRegions ?? []),
+                regionStatusesJson: JSON.stringify(a.regionStatuses ?? {}),
+                diagnosis: a.diagnosis ? String(a.diagnosis) : null,
+                prompt: a.prompt ? String(a.prompt) : null,
+                createdAt: now,
+                updatedAt: now,
+              })
+              .run();
+          } else {
+            this.db
+              .update(schema.globalRollouts)
+              .set({
+                phase: a.phase !== undefined ? String(a.phase) : existing.phase,
+                status: a.status !== undefined ? String(a.status) : existing.status,
+                regionStatusesJson:
+                  a.regionStatuses !== undefined
+                    ? JSON.stringify(a.regionStatuses)
+                    : existing.regionStatusesJson,
+                diagnosis: a.diagnosis !== undefined ? String(a.diagnosis) : existing.diagnosis,
+                updatedAt: now,
+              })
+              .where(eq(schema.globalRollouts.id, id))
+              .run();
+          }
+          return jsonResult({ ok: true, id });
+        },
+      }),
+      defineTool({
+        name: "tell_region",
+        description: "Send a task/directive message directly to a RegionAgentDO's Pi Durable agent via Workers RPC.",
+        replay: "unsafe",
+        parameters: {
+          type: "object",
+          properties: {
+            regionId: { type: "string" },
+            message: { type: "string" },
+          },
+          required: ["regionId", "message"],
+        },
+        execute: async (args) => {
+          const { regionId, message } = args as { regionId: string; message: string };
+          const reg = this.db.select().from(schema.regions).where(eq(schema.regions.regionId, regionId)).get();
+          const stub = this.getRegionStub(regionId, reg?.locationHint);
+          const reply = await stub.submitAgentMessage(message);
+          return jsonResult({ ok: true, regionId, ...reply });
+        },
+      }),
+      defineTool({
+        name: "set_region_active_version",
+        description: "Record the active promoted version on a region row.",
+        replay: "safe",
+        parameters: {
+          type: "object",
+          properties: {
+            regionId: { type: "string" },
+            version: { type: "string" },
+          },
+          required: ["regionId", "version"],
+        },
+        execute: async (args) => {
+          const { regionId, version } = args as { regionId: string; version: string };
+          this.db
+            .update(schema.regions)
+            .set({ activeVersion: version })
+            .where(eq(schema.regions.regionId, regionId))
+            .run();
+          return jsonResult({ ok: true });
+        },
+      }),
+      defineTool({
+        name: "set_region_weights",
+        description: "Update global edge traffic weights across regions and optionally clear routes for an offline region.",
+        replay: "safe",
+        parameters: {
+          type: "object",
+          properties: {
+            weights: { type: "object" },
+            clearRoutesForRegion: { type: "string" },
+          },
+          required: ["weights"],
+        },
+        execute: async (args) => {
+          const { weights, clearRoutesForRegion } = args as {
+            weights: Record<string, number>;
+            clearRoutesForRegion?: string;
+          };
+          for (const [regionId, weight] of Object.entries(weights)) {
+            this.db
+              .update(schema.regions)
+              .set({ trafficWeight: Number(weight) })
+              .where(eq(schema.regions.regionId, regionId))
+              .run();
+          }
+          if (clearRoutesForRegion) {
+            this.db
+              .delete(schema.globalRoutes)
+              .where(eq(schema.globalRoutes.regionId, clearRoutesForRegion))
+              .run();
+          }
+          return jsonResult({ ok: true, weights });
+        },
+      }),
+      defineTool({
+        name: "record_audit",
+        description: "Append an entry to the global audit log.",
+        replay: "safe",
+        parameters: {
+          type: "object",
+          properties: {
+            regionId: { type: "string" },
+            skillName: { type: "string" },
+            action: { type: "string" },
+            detail: { type: "string" },
+          },
+          required: ["action", "detail"],
+        },
+        execute: async (args) => {
+          const { regionId, skillName, action, detail } = args as {
+            regionId?: string;
+            skillName?: string;
+            action: string;
+            detail: string;
+          };
+          this.recordAudit("global", regionId ?? null, "global-agent", skillName ?? null, action, detail);
+          return jsonResult({ ok: true });
+        },
+      }),
+    ];
+
+    return openPiAgentRuntime({
+      storage: this.ctx.storage,
+      env: this.env,
+      scope: "global",
+      systemPrompt,
+      tools,
+    });
+  }
+
+  async alarm(): Promise<void> {
+    const runtime = await this.getRuntime();
+    runtime.harness.resume();
+  }
+
   async registerRegion(reg: RegionRegistration): Promise<RegionSummary> {
     const now = Date.now();
-    await ensurePiDurableStorage(this.ctx.storage);
-
     this.db
       .insert(schema.regions)
       .values({
@@ -132,22 +413,72 @@ export class GlobalAgentDO extends DurableObject<Env> {
       })
       .run();
 
-    // Initialize regional DO via pure Workers RPC.
     const regionStub = this.getRegionStub(reg.regionId, reg.locationHint);
     await regionStub.initializeRegion(reg);
-
-    this.recordAudit("global", reg.regionId, "global-agent", null, "region.registered", `Registered ${reg.regionId} (${reg.provider})`);
+    this.recordAudit("global", reg.regionId, "system", null, "region.registered", `Registered ${reg.regionId} (${reg.provider})`);
 
     const row = this.db.select().from(schema.regions).where(eq(schema.regions.regionId, reg.regionId)).get()!;
     return this.mapRegion(row);
   }
 
+  /** Freeform chat / operator command directly into the GlobalAgent Pi Durable Harness. */
+  async sendOperatorPrompt(prompt: string, actor = "operator"): Promise<{ reply: string; usedLlm: boolean }> {
+    this.recordAudit("global", null, actor, null, "operator.prompt", prompt);
+    const runtime = await this.getRuntime();
+    const reply = await runtime.submitAndWait(prompt);
+    return { reply, usedLlm: runtime.isRealLlm };
+  }
+
+  /** Submits a deploy request straight to the GlobalAgent Pi Durable Harness (zero hardcoded wave logic). */
+  async deployService(req: DeployRequest, actor = "operator"): Promise<GlobalRolloutRecord> {
+    const intentVersion = this.nextIntentVersion();
+    const rolloutId = `rollout-${intentVersion}-${crypto.randomUUID().slice(0, 6)}`;
+    const runtime = await this.getRuntime();
+    await runtime.submitAndWait(
+      JSON.stringify({
+        event: "global_deploy_requested",
+        actor,
+        intentVersion,
+        rolloutId,
+        request: req,
+      }),
+    );
+
+    const row = this.db
+      .select()
+      .from(schema.globalRollouts)
+      .where(eq(schema.globalRollouts.id, rolloutId))
+      .get();
+    if (!row) {
+      throw new Error(`GlobalAgent did not persist rollout ${rolloutId}`);
+    }
+    return this.mapRollout(row);
+  }
+
+  /** Receives a regional rollout report via Workers RPC and hands it directly to the GlobalAgent Pi Durable Harness. */
+  async reportRegionRollout(report: RegionalRolloutReport): Promise<{ ok: true; globalStatus: string }> {
+    const runtime = await this.getRuntime();
+    await runtime.submitFollowUpOrWait(
+      JSON.stringify({
+        event: "region_rollout_reported",
+        report,
+      }),
+    );
+    const row = this.db
+      .select()
+      .from(schema.globalRollouts)
+      .where(eq(schema.globalRollouts.id, report.rolloutId))
+      .get();
+    return { ok: true, globalStatus: row?.status ?? "unknown" };
+  }
+
+  /** Receives regional heartbeat summaries via Workers RPC; delegates regional blackouts to the GlobalAgent Pi Durable Harness. */
   async reportRegionHeartbeat(input: {
     regionId: string;
     connectedNodes: number;
     activeVersion: string | null;
     status: "healthy" | "degraded" | "offline";
-  }): Promise<{ ok: true; failoverTriggered: boolean }> {
+  }): Promise<{ ok: true }> {
     const now = Date.now();
     const existing = this.db
       .select()
@@ -155,7 +486,7 @@ export class GlobalAgentDO extends DurableObject<Env> {
       .where(eq(schema.regions.regionId, input.regionId))
       .get();
 
-    const wasHealthy = existing && existing.status === "healthy" && existing.connectedNodes > 0;
+    const wasHealthy = Boolean(existing && existing.status === "healthy" && existing.connectedNodes > 0);
 
     if (!existing) {
       this.db
@@ -171,7 +502,7 @@ export class GlobalAgentDO extends DurableObject<Env> {
           createdAt: now,
         })
         .run();
-      return { ok: true, failoverTriggered: false };
+      return { ok: true };
     }
 
     this.db
@@ -185,50 +516,19 @@ export class GlobalAgentDO extends DurableObject<Env> {
       .where(eq(schema.regions.regionId, input.regionId))
       .run();
 
-    // Execute global multi-cloud-failover/SKILL.md when a previously healthy region goes dark.
-    let failoverTriggered = false;
     if (wasHealthy && input.connectedNodes === 0) {
-      const survivors = this.db
-        .select()
-        .from(schema.regions)
-        .all()
-        .filter((r) => r.regionId !== input.regionId && r.connectedNodes > 0 && r.status === "healthy");
-
-      if (survivors.length > 0) {
-        failoverTriggered = true;
-        this.db
-          .update(schema.regions)
-          .set({ trafficWeight: 0 })
-          .where(eq(schema.regions.regionId, input.regionId))
-          .run();
-
-        const perSurvivorWeight = Math.floor(100 / survivors.length);
-        for (const s of survivors) {
-          this.db
-            .update(schema.regions)
-            .set({ trafficWeight: perSurvivorWeight })
-            .where(eq(schema.regions.regionId, s.regionId))
-            .run();
-        }
-
-        // Remove impaired region from global routes immediately.
-        this.db
-          .delete(schema.globalRoutes)
-          .where(eq(schema.globalRoutes.regionId, input.regionId))
-          .run();
-
-        this.recordAudit(
-          "global",
-          input.regionId,
-          "global-agent",
-          "multi-cloud-failover",
-          "failover.shifted",
-          `Region ${input.regionId} dropped to 0 healthy nodes; shifted 100% traffic to ${survivors.map((s) => s.regionId).join(", ")}`,
-        );
-      }
+      const runtime = await this.getRuntime();
+      await runtime.submitAndWait(
+        JSON.stringify({
+          event: "region_health_degraded",
+          regionId: input.regionId,
+          connectedNodes: 0,
+          reason: "All worker nodes in region went offline",
+        }),
+      );
     }
 
-    return { ok: true, failoverTriggered };
+    return { ok: true };
   }
 
   async syncRegionRoutes(regionId: string, service: string, routes: RouteTarget[]): Promise<{ ok: true }> {
@@ -260,256 +560,6 @@ export class GlobalAgentDO extends DurableObject<Env> {
         .run();
     }
     return { ok: true };
-  }
-
-  async deployService(req: DeployRequest, actor = "operator"): Promise<GlobalRolloutRecord> {
-    const now = Date.now();
-    const allRegions = this.db.select().from(schema.regions).all();
-    const targetRegions =
-      req.targetRegions && req.targetRegions.length > 0
-        ? req.targetRegions
-        : allRegions.filter((r) => r.status !== "offline").map((r) => r.regionId);
-
-    if (targetRegions.length === 0) {
-      throw new Error("No target regions registered in cluster");
-    }
-
-    const canaryRegion =
-      req.canaryRegion && targetRegions.includes(req.canaryRegion)
-        ? req.canaryRegion
-        : targetRegions[0];
-
-    const intentVersion = this.nextIntentVersion();
-    const rolloutId = `rollout-${intentVersion}-${crypto.randomUUID().slice(0, 6)}`;
-    const existingBaseline = allRegions.find((r) => r.activeVersion)?.activeVersion ?? null;
-
-    const regionStatuses: Record<string, { status: string; phase: string; diagnosis: string }> = {};
-    for (const regionId of targetRegions) {
-      regionStatuses[regionId] = {
-        status: regionId === canaryRegion || req.strategy === "direct" ? "dispatched" : "pending_wave",
-        phase: regionId === canaryRegion ? "wave-0" : "queued",
-        diagnosis: "",
-      };
-    }
-
-    const phase = req.strategy === "canary" ? "wave-0" : "wave-all";
-    this.db
-      .insert(schema.globalRollouts)
-      .values({
-        id: rolloutId,
-        intentVersion,
-        service: req.service,
-        baselineVersion: existingBaseline,
-        candidateVersion: req.version,
-        command: req.command,
-        argsJson: JSON.stringify(req.args ?? []),
-        envJson: JSON.stringify(req.env ?? {}),
-        port: req.port,
-        strategy: req.strategy,
-        phase,
-        status: "in_progress",
-        canaryRegion,
-        targetRegionsJson: JSON.stringify(targetRegions),
-        regionStatusesJson: JSON.stringify(regionStatuses),
-        diagnosis: `Dispatched ${req.service}@${req.version} (${req.strategy}) starting with ${canaryRegion}`,
-        prompt: req.prompt ?? null,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .run();
-
-    this.recordAudit(
-      "global",
-      canaryRegion,
-      actor,
-      "multi-region-rollout",
-      "rollout.started",
-      `Intent v${intentVersion}: ${req.service}@${req.version} (${req.strategy}) -> Wave 0: ${canaryRegion}; pending: ${targetRegions.filter((r) => r !== canaryRegion).join(", ") || "none"}`,
-    );
-
-    const waveRegions = req.strategy === "canary" ? [canaryRegion] : targetRegions;
-    await Promise.all(
-      waveRegions.map(async (regionId) => {
-        const reg = allRegions.find((r) => r.regionId === regionId);
-        const stub = this.getRegionStub(regionId, reg?.locationHint);
-        const directive: RegionalRolloutDirective = {
-          intentVersion,
-          rolloutId,
-          service: req.service,
-          baselineVersion: existingBaseline,
-          candidateVersion: req.version,
-          command: req.command,
-          args: req.args ?? [],
-          env: req.env ?? {},
-          port: req.port,
-          strategy: req.strategy,
-          soakSeconds: 20,
-          prompt: req.prompt,
-        };
-        await stub.applyRollout(directive);
-      }),
-    );
-
-    const updated = this.db
-      .select()
-      .from(schema.globalRollouts)
-      .where(eq(schema.globalRollouts.id, rolloutId))
-      .get()!;
-    return this.mapRollout(updated);
-  }
-
-  async reportRegionRollout(report: RegionalRolloutReport): Promise<{ ok: true; globalStatus: string }> {
-    const rollout = this.db
-      .select()
-      .from(schema.globalRollouts)
-      .where(eq(schema.globalRollouts.id, report.rolloutId))
-      .get();
-
-    if (!rollout || rollout.intentVersion !== report.intentVersion) {
-      return { ok: true, globalStatus: "ignored_stale" };
-    }
-
-    const now = Date.now();
-    const targetRegions = JSON.parse(rollout.targetRegionsJson) as string[];
-    const statuses = JSON.parse(rollout.regionStatusesJson) as Record<
-      string,
-      { status: string; phase: string; diagnosis: string }
-    >;
-
-    statuses[report.regionId] = {
-      status: report.status,
-      phase: report.phase,
-      diagnosis: report.diagnosis,
-    };
-
-    if (report.status === "rolled_back" || report.status === "failed") {
-      // Per global/multi-region-rollout/SKILL.md: HALT remaining waves immediately!
-      for (const regionId of targetRegions) {
-        if (statuses[regionId]?.status === "pending_wave") {
-          statuses[regionId] = {
-            status: "halted_untouched",
-            phase: "halted",
-            diagnosis: `Spared: ${report.regionId} rolled back ${report.service}@${report.candidateVersion}`,
-          };
-        }
-      }
-
-      const diagnosis = `Global rollout HALTED at ${rollout.phase}: ${report.regionId} ${report.status}. ${report.diagnosis}`;
-      this.db
-        .update(schema.globalRollouts)
-        .set({
-          status: "halted",
-          phase: "halted",
-          regionStatusesJson: JSON.stringify(statuses),
-          diagnosis,
-          updatedAt: now,
-        })
-        .where(eq(schema.globalRollouts.id, rollout.id))
-        .run();
-
-      this.recordAudit("global", report.regionId, "global-agent", "multi-region-rollout", "rollout.halted", diagnosis);
-      return { ok: true, globalStatus: "halted" };
-    }
-
-    if (report.status === "promoted") {
-      this.db
-        .update(schema.regions)
-        .set({ activeVersion: report.candidateVersion })
-        .where(eq(schema.regions.regionId, report.regionId))
-        .run();
-
-      const pendingRegions = targetRegions.filter((r) => statuses[r]?.status === "pending_wave");
-      if (pendingRegions.length > 0 && rollout.phase === "wave-0") {
-        // Wave 0 passed -> fan out Wave 1 in parallel via Workers RPC!
-        for (const r of pendingRegions) {
-          statuses[r] = { status: "dispatched", phase: "wave-1", diagnosis: "Dispatched after Wave 0 passed" };
-        }
-        this.db
-          .update(schema.globalRollouts)
-          .set({
-            phase: "wave-1",
-            regionStatusesJson: JSON.stringify(statuses),
-            diagnosis: `Wave 0 (${report.regionId}) promoted cleanly; rolling Wave 1: ${pendingRegions.join(", ")}`,
-            updatedAt: now,
-          })
-          .where(eq(schema.globalRollouts.id, rollout.id))
-          .run();
-
-        this.recordAudit(
-          "global",
-          null,
-          "global-agent",
-          "multi-region-rollout",
-          "rollout.wave1",
-          `Wave 0 (${report.regionId}) promoted -> dispatching Wave 1 (${pendingRegions.join(", ")})`,
-        );
-
-        const allRegions = this.db.select().from(schema.regions).all();
-        const args = JSON.parse(rollout.argsJson) as string[];
-        const envVars = JSON.parse(rollout.envJson) as Record<string, string>;
-        await Promise.all(
-          pendingRegions.map(async (regionId) => {
-            const reg = allRegions.find((r) => r.regionId === regionId);
-            const stub = this.getRegionStub(regionId, reg?.locationHint);
-            await stub.applyRollout({
-              intentVersion: rollout.intentVersion,
-              rolloutId: rollout.id,
-              service: rollout.service,
-              baselineVersion: rollout.baselineVersion,
-              candidateVersion: rollout.candidateVersion,
-              command: rollout.command,
-              args,
-              env: envVars,
-              port: rollout.port,
-              strategy: rollout.strategy as "canary" | "rolling" | "direct",
-              soakSeconds: 20,
-              prompt: rollout.prompt ?? undefined,
-            });
-          }),
-        );
-        return { ok: true, globalStatus: "in_progress" };
-      }
-
-      const allPromoted = targetRegions.every((r) => statuses[r]?.status === "promoted");
-      this.db
-        .update(schema.globalRollouts)
-        .set({
-          status: allPromoted ? "completed" : "in_progress",
-          phase: allPromoted ? "completed" : rollout.phase,
-          regionStatusesJson: JSON.stringify(statuses),
-          diagnosis: allPromoted
-            ? `All ${targetRegions.length} regions promoted to ${rollout.service}@${rollout.candidateVersion}`
-            : rollout.diagnosis,
-          updatedAt: now,
-        })
-        .where(eq(schema.globalRollouts.id, rollout.id))
-        .run();
-
-      if (allPromoted) {
-        this.recordAudit(
-          "global",
-          null,
-          "global-agent",
-          "multi-region-rollout",
-          "rollout.completed",
-          `Completed multi-region rollout of ${rollout.service}@${rollout.candidateVersion} across ${targetRegions.join(", ")}`,
-        );
-      }
-
-      return { ok: true, globalStatus: allPromoted ? "completed" : "in_progress" };
-    }
-
-    // Soaking progress update.
-    this.db
-      .update(schema.globalRollouts)
-      .set({
-        regionStatusesJson: JSON.stringify(statuses),
-        updatedAt: now,
-      })
-      .where(eq(schema.globalRollouts.id, rollout.id))
-      .run();
-
-    return { ok: true, globalStatus: rollout.status };
   }
 
   async getSkill(scope: SkillScope, name: string): Promise<SkillDocument | null> {
@@ -558,8 +608,7 @@ export class GlobalAgentDO extends DurableObject<Env> {
 
   async getRegionSnapshot(regionId: string): Promise<RegionalSnapshot> {
     const reg = this.db.select().from(schema.regions).where(eq(schema.regions.regionId, regionId)).get();
-    const stub = this.getRegionStub(regionId, reg?.locationHint);
-    return stub.getSnapshot();
+    return this.getRegionStub(regionId, reg?.locationHint).getSnapshot();
   }
 
   async getGlobalRoutes(service?: string): Promise<RouteTarget[]> {
@@ -596,6 +645,14 @@ export class GlobalAgentDO extends DurableObject<Env> {
       .all();
     const routeRows = this.db.select().from(schema.globalRoutes).all();
 
+    let transcript: AgentTranscriptEntry[] = [];
+    try {
+      const runtime = await this.getRuntime();
+      transcript = await runtime.getTranscript(30);
+    } catch {
+      transcript = [];
+    }
+
     return {
       clusterId: meta?.clusterId ?? "default",
       intentVersion: meta?.intentVersion ?? 0,
@@ -621,6 +678,7 @@ export class GlobalAgentDO extends DurableObject<Env> {
         address: r.address,
         weight: r.weight,
       })),
+      transcript,
     };
   }
 

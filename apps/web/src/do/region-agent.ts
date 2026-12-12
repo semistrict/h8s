@@ -4,27 +4,37 @@ import type {
   NodeCommand,
   NodeEvent,
   NodeRecordView,
-  RegionalRolloutDirective,
+  RegionalRolloutReport,
   RegionalSnapshot,
   RegionRegistration,
   RouteTarget,
+  SkillScope,
   WorkloadStatus,
 } from "@h8s/protocol";
-import { NodeEventSchema } from "@h8s/protocol";
+import { NodeCommandSchema, NodeEventSchema } from "@h8s/protocol";
+import { defineTool } from "@earendil-works/pi-durable";
 import { desc, eq } from "drizzle-orm";
 import { drizzle, type DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import migrations from "../../drizzle/region/migrations.js";
-import {
-  ensurePiDurableStorage,
-  evaluateCanaryLogsWithSkill,
-  parseCanarySkillParameters,
-} from "../agent/skill-engine";
+import { awsEc2Call, gcpComputeCall, rewindClusterCall } from "../agent/cloud-tools";
+import { openPiAgentRuntime, type AgentRuntime } from "../agent/pi-harness";
 import * as schema from "../db/region/schema";
 import type { Env } from "../env";
 
+function jsonResult(value: unknown) {
+  return { output: [{ type: "text" as const, text: JSON.stringify(value) }] };
+}
+
+/**
+ * Regional control-plane Durable Object (`RegionAgentDO`).
+ * Contains ZERO hardcoded rollout, canary, or triage business logic: it exposes only thin
+ * Drizzle SQLite, node-command, routing, alarm, Workers RPC, and raw signed cloud API tools
+ * to a multi-turn Pi Durable `Harness` guided by layered Markdown skills.
+ */
 export class RegionAgentDO extends DurableObject<Env> {
   private db: DrizzleSqliteDODatabase<typeof schema>;
+  private runtimePromise: Promise<AgentRuntime> | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -53,25 +63,524 @@ export class RegionAgentDO extends DurableObject<Env> {
       .run();
   }
 
+  private getOnlineNodes(): NodeRecordView[] {
+    const regionId = this.getRegionIdSync();
+    return this.db
+      .select()
+      .from(schema.nodes)
+      .all()
+      .map((n) => ({
+        nodeId: n.nodeId,
+        regionId,
+        provider: n.provider as NodeRecordView["provider"],
+        ip: n.ip,
+        role: n.role as "worker" | "proxy",
+        status: n.status as "online" | "offline" | "cordoned",
+        lastSeenAt: n.lastSeenAt,
+        workloads: JSON.parse(n.workloadsJson) as WorkloadStatus[],
+      }));
+  }
+
+  private enqueueCommand(nodeId: string, command: NodeCommand): void {
+    const now = Date.now();
+    const sockets = this.ctx.getWebSockets(nodeId);
+    const deliveredDirectly = sockets.length > 0;
+    for (const ws of sockets) {
+      try {
+        ws.send(JSON.stringify(command));
+      } catch {
+        // Fallback to queued poll delivery
+      }
+    }
+
+    this.db
+      .insert(schema.pendingCommands)
+      .values({
+        requestId: command.requestId,
+        nodeId,
+        commandJson: JSON.stringify(command),
+        status: deliveredDirectly ? "dispatched" : "pending",
+        createdAt: now,
+        updatedAt: now,
+      })
+      .run();
+  }
+
+  private async setServiceRoutes(service: string, targets: RouteTarget[]): Promise<void> {
+    const now = Date.now();
+    this.db.delete(schema.regionRoutes).where(eq(schema.regionRoutes.service, service)).run();
+    for (const target of targets) {
+      this.db
+        .insert(schema.regionRoutes)
+        .values({
+          id: target.id,
+          service: target.service,
+          version: target.version,
+          nodeId: target.nodeId,
+          address: target.address,
+          weight: target.weight,
+          updatedAt: now,
+        })
+        .run();
+    }
+
+    const proxyNodes = this.getOnlineNodes().filter((n) => n.role === "proxy" && n.status === "online");
+    for (const proxy of proxyNodes) {
+      this.enqueueCommand(proxy.nodeId, {
+        type: "set_routes",
+        requestId: crypto.randomUUID(),
+        service,
+        targets,
+      });
+    }
+
+    const regionId = this.getRegionIdSync();
+    await this.env.GLOBAL_AGENT.getByName("default").syncRegionRoutes(regionId, service, targets);
+  }
+
+  private async getRuntime(): Promise<AgentRuntime> {
+    if (!this.runtimePromise) {
+      this.runtimePromise = this.createRuntime();
+    }
+    return this.runtimePromise;
+  }
+
+  private async createRuntime(): Promise<AgentRuntime> {
+    const regionId = this.getRegionIdSync();
+    const systemPrompt = [
+      `You are the regional control-plane agent for hallucin8s (region: ${regionId}).`,
+      "You have NO hardcoded controllers. Always load the relevant Markdown skill(s) via `list_skills` / `load_skill` before acting.",
+      "For raw cloud provisioning or debugging, use `aws_ec2_call`, `gcp_compute_call`, or `rewind_cluster_call` guided by `skills/cloud/*`.",
+      "Keep all decisions grounded in observed tool outputs and logs, and report regional rollout outcomes to GlobalAgent via `report_to_global`.",
+    ].join("\n");
+
+    const tools = [
+      defineTool({
+        name: "list_skills",
+        description: "List all available Markdown operator skills across global, regional, and cloud layers.",
+        replay: "safe",
+        parameters: { type: "object", properties: {} },
+        execute: async () => {
+          const all = await this.env.GLOBAL_AGENT.getByName("default").listSkills();
+          return jsonResult(all.map((s) => ({ scope: s.scope, name: s.name, description: s.description })));
+        },
+      }),
+      defineTool({
+        name: "load_skill",
+        description: "Load the full Markdown instructions for a skill by scope and name.",
+        replay: "safe",
+        parameters: {
+          type: "object",
+          properties: {
+            scope: { type: "string", enum: ["global", "regional", "cloud"] },
+            name: { type: "string" },
+          },
+          required: ["scope", "name"],
+        },
+        execute: async (args) => {
+          const { scope, name } = args as { scope: SkillScope; name: string };
+          const skill = await this.env.GLOBAL_AGENT.getByName("default").getSkill(scope, name);
+          return jsonResult(skill ?? { error: `Skill ${scope}/${name} not found` });
+        },
+      }),
+      defineTool({
+        name: "list_nodes",
+        description: "List all worker and proxy nodes in this region with their live workloads.",
+        replay: "safe",
+        parameters: { type: "object", properties: {} },
+        execute: async () => jsonResult(this.getOnlineNodes()),
+      }),
+      defineTool({
+        name: "get_rollout",
+        description: "Fetch a persisted regional rollout checkpoint row by rolloutId.",
+        replay: "safe",
+        parameters: {
+          type: "object",
+          properties: { rolloutId: { type: "string" } },
+          required: ["rolloutId"],
+        },
+        execute: async (args) => {
+          const { rolloutId } = args as { rolloutId: string };
+          const row = this.db
+            .select()
+            .from(schema.regionRollouts)
+            .where(eq(schema.regionRollouts.id, rolloutId))
+            .get();
+          return jsonResult(row ?? null);
+        },
+      }),
+      defineTool({
+        name: "save_rollout",
+        description: "Insert or update a regional rollout checkpoint row in SQLite.",
+        replay: "safe",
+        parameters: { type: "object", properties: {}, additionalProperties: true },
+        execute: async (args) => {
+          const a = args as Record<string, unknown>;
+          const id = String(a.id);
+          const now = Date.now();
+          const existing = this.db
+            .select()
+            .from(schema.regionRollouts)
+            .where(eq(schema.regionRollouts.id, id))
+            .get();
+
+          if (!existing) {
+            this.db
+              .insert(schema.regionRollouts)
+              .values({
+                id,
+                intentVersion: Number(a.intentVersion ?? 1),
+                service: String(a.service ?? "api"),
+                baselineVersion: a.baselineVersion ? String(a.baselineVersion) : null,
+                candidateVersion: String(a.candidateVersion ?? "v1"),
+                command: String(a.command ?? "/app/demo-app"),
+                argsJson: JSON.stringify(a.args ?? []),
+                envJson: JSON.stringify(a.env ?? {}),
+                port: Number(a.port ?? 8081),
+                strategy: String(a.strategy ?? "canary"),
+                phase: String(a.phase ?? "init"),
+                status: String(a.status ?? "soaking"),
+                candidateNode: a.candidateNode ? String(a.candidateNode) : null,
+                candidatePort: a.candidatePort ? Number(a.candidatePort) : null,
+                soakSeconds: Number(a.soakSeconds ?? 20),
+                diagnosis: a.diagnosis ? String(a.diagnosis) : null,
+                prompt: a.prompt ? String(a.prompt) : null,
+                createdAt: now,
+                updatedAt: now,
+              })
+              .run();
+          } else {
+            this.db
+              .update(schema.regionRollouts)
+              .set({
+                phase: a.phase !== undefined ? String(a.phase) : existing.phase,
+                status: a.status !== undefined ? String(a.status) : existing.status,
+                candidateNode: a.candidateNode !== undefined ? String(a.candidateNode) : existing.candidateNode,
+                candidatePort: a.candidatePort !== undefined ? Number(a.candidatePort) : existing.candidatePort,
+                diagnosis: a.diagnosis !== undefined ? String(a.diagnosis) : existing.diagnosis,
+                updatedAt: now,
+              })
+              .where(eq(schema.regionRollouts.id, id))
+              .run();
+          }
+          return jsonResult({ ok: true, id });
+        },
+      }),
+      defineTool({
+        name: "send_node_command",
+        description: "Send a raw NodeCommand (`start_workload`, `stop_workload`, `fetch_logs`, `status`) to a node.",
+        replay: "unsafe",
+        parameters: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string" },
+            command: { type: "object" },
+          },
+          required: ["nodeId", "command"],
+        },
+        execute: async (args) => {
+          const { nodeId, command } = args as { nodeId: string; command: unknown };
+          const parsed = NodeCommandSchema.parse(command);
+          this.enqueueCommand(nodeId, parsed);
+          return jsonResult({ ok: true, nodeId, requestId: parsed.requestId });
+        },
+      }),
+      defineTool({
+        name: "get_command_results",
+        description: "Read recent completed command results (including fetched workload logs) from SQLite.",
+        replay: "safe",
+        parameters: {
+          type: "object",
+          properties: { limit: { type: "number" } },
+        },
+        execute: async (args) => {
+          const limit = Number((args as { limit?: number }).limit ?? 20);
+          const rows = this.db
+            .select()
+            .from(schema.pendingCommands)
+            .orderBy(desc(schema.pendingCommands.updatedAt))
+            .limit(limit)
+            .all()
+            .map((r) => ({
+              requestId: r.requestId,
+              nodeId: r.nodeId,
+              status: r.status,
+              command: JSON.parse(r.commandJson),
+              result: r.resultJson ? JSON.parse(r.resultJson) : null,
+            }));
+          return jsonResult(rows);
+        },
+      }),
+      defineTool({
+        name: "set_routes",
+        description: "Set weighted traffic targets for a service in this region, pushing updates to proxies and GlobalAgent.",
+        replay: "safe",
+        parameters: {
+          type: "object",
+          properties: {
+            service: { type: "string" },
+            targets: { type: "array", items: { type: "object" } },
+          },
+          required: ["service", "targets"],
+        },
+        execute: async (args) => {
+          const { service, targets } = args as { service: string; targets: RouteTarget[] };
+          await this.setServiceRoutes(service, targets);
+          return jsonResult({ ok: true, service, count: targets.length });
+        },
+      }),
+      defineTool({
+        name: "schedule_wakeup",
+        description: "Schedule a future Durable Object alarm that will wake this regional agent with a prompt.",
+        replay: "safe",
+        parameters: {
+          type: "object",
+          properties: {
+            reason: { type: "string" },
+            delaySec: { type: "number" },
+            payload: { type: "object" },
+          },
+          required: ["reason", "delaySec"],
+        },
+        execute: async (args) => {
+          const { reason, delaySec, payload } = args as {
+            reason: string;
+            delaySec: number;
+            payload?: Record<string, unknown>;
+          };
+          await this.scheduleWakeup(reason, delaySec, payload ?? {});
+          return jsonResult({ ok: true, reason, delaySec });
+        },
+      }),
+      defineTool({
+        name: "report_to_global",
+        description: "Report regional rollout progress, promotion, or rollback up to GlobalAgentDO via Workers RPC.",
+        replay: "unsafe",
+        parameters: {
+          type: "object",
+          properties: {
+            intentVersion: { type: "number" },
+            rolloutId: { type: "string" },
+            service: { type: "string" },
+            candidateVersion: { type: "string" },
+            status: { type: "string", enum: ["soaking", "promoted", "rolled_back", "failed"] },
+            phase: { type: "string" },
+            diagnosis: { type: "string" },
+            evidence: { type: "array", items: { type: "string" } },
+          },
+          required: ["intentVersion", "rolloutId", "service", "candidateVersion", "status", "phase", "diagnosis"],
+        },
+        execute: async (args) => {
+          const a = args as Omit<RegionalRolloutReport, "regionId" | "reportedAt">;
+          const report: RegionalRolloutReport = {
+            ...a,
+            regionId: this.getRegionIdSync(),
+            evidence: a.evidence ?? [],
+            reportedAt: Date.now(),
+          };
+          const res = await this.env.GLOBAL_AGENT.getByName("default").reportRegionRollout(report);
+          return jsonResult(res);
+        },
+      }),
+      defineTool({
+        name: "aws_ec2_call",
+        description: "Invoke the raw AWS EC2 Query API (SigV4-signed by the DO; no abstraction layer).",
+        replay: "unsafe",
+        parameters: {
+          type: "object",
+          properties: {
+            region: { type: "string" },
+            action: { type: "string" },
+            params: { type: "object" },
+          },
+          required: ["region", "action"],
+        },
+        execute: async (args) => {
+          const input = args as { region: string; action: string; params?: Record<string, string> };
+          return jsonResult(await awsEc2Call(this.env, input));
+        },
+      }),
+      defineTool({
+        name: "gcp_compute_call",
+        description: "Invoke the raw GCP Compute Engine v1 REST API (authenticated with Service Account OAuth2 JWT).",
+        replay: "unsafe",
+        parameters: {
+          type: "object",
+          properties: {
+            method: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE"] },
+            path: { type: "string" },
+            body: { type: "object" },
+          },
+          required: ["method", "path"],
+        },
+        execute: async (args) => {
+          const input = args as {
+            method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+            path: string;
+            body?: Record<string, unknown>;
+          };
+          return jsonResult(await gcpComputeCall(this.env, input));
+        },
+      }),
+      defineTool({
+        name: "rewind_cluster_call",
+        description: "Invoke a raw Rewind VM ClusterService RPC via the local bridge.",
+        replay: "unsafe",
+        parameters: {
+          type: "object",
+          properties: {
+            rpc: { type: "string" },
+            params: { type: "object" },
+          },
+          required: ["rpc"],
+        },
+        execute: async (args) => {
+          const input = args as { rpc: string; params?: Record<string, unknown> };
+          return jsonResult(await rewindClusterCall(this.env, input));
+        },
+      }),
+      defineTool({
+        name: "record_audit",
+        description: "Append an entry to the regional audit log.",
+        replay: "safe",
+        parameters: {
+          type: "object",
+          properties: {
+            skillName: { type: "string" },
+            action: { type: "string" },
+            detail: { type: "string" },
+          },
+          required: ["action", "detail"],
+        },
+        execute: async (args) => {
+          const { skillName, action, detail } = args as {
+            skillName?: string;
+            action: string;
+            detail: string;
+          };
+          this.recordAudit("region-agent", skillName ?? null, action, detail);
+          return jsonResult({ ok: true });
+        },
+      }),
+    ];
+
+    return openPiAgentRuntime({
+      storage: this.ctx.storage,
+      env: this.env,
+      scope: "regional",
+      systemPrompt,
+      tools,
+    });
+  }
+
   async initializeRegion(reg: RegionRegistration): Promise<{ ok: true; regionId: string }> {
     const now = Date.now();
     this.db
       .insert(schema.regionMeta)
-      .values({
-        id: 1,
-        regionId: reg.regionId,
-        provider: reg.provider,
-        updatedAt: now,
-      })
+      .values({ id: 1, regionId: reg.regionId, provider: reg.provider, updatedAt: now })
       .onConflictDoUpdate({
         target: schema.regionMeta.id,
         set: { regionId: reg.regionId, provider: reg.provider, updatedAt: now },
       })
       .run();
 
-    await ensurePiDurableStorage(this.ctx.storage);
+    await this.getRuntime();
     this.recordAudit("system", null, "region.initialized", `Initialized region ${reg.regionId} (${reg.provider})`);
     return { ok: true, regionId: reg.regionId };
+  }
+
+  /** Workers RPC entrypoint: deliver any natural-language or JSON event straight into Pi Durable. */
+  async submitAgentMessage(message: string): Promise<{ reply: string; usedLlm: boolean }> {
+    const runtime = await this.getRuntime();
+    const reply = await runtime.submitAndWait(message);
+    return { reply, usedLlm: runtime.isRealLlm };
+  }
+
+  /** Trigger a canary soak evaluation turn inside the regional Pi Durable agent. */
+  async evaluateCanarySoak(
+    rolloutId: string,
+    suppliedLogs?: { baselineLogs: string[]; candidateLogs: string[] },
+  ): Promise<{
+    phase: string;
+    status: string;
+    diagnosis: string;
+    usedLlm: boolean;
+  }> {
+    const runtime = await this.getRuntime();
+    await runtime.submitAndWait(
+      JSON.stringify({
+        event: "alarm:canary_soak",
+        rolloutId,
+        baselineLogs: suppliedLogs?.baselineLogs ?? [],
+        candidateLogs: suppliedLogs?.candidateLogs ?? [],
+      }),
+    );
+
+    const row = this.db
+      .select()
+      .from(schema.regionRollouts)
+      .where(eq(schema.regionRollouts.id, rolloutId))
+      .get();
+
+    return {
+      phase: row?.phase ?? "unknown",
+      status: row?.status ?? "unknown",
+      diagnosis: row?.diagnosis ?? "",
+      usedLlm: runtime.isRealLlm,
+    };
+  }
+
+  async scheduleWakeup(reason: string, delaySec: number, payload: Record<string, unknown>): Promise<void> {
+    const fireAt = Date.now() + Math.max(1, delaySec) * 1000;
+    this.db
+      .insert(schema.regionAlarms)
+      .values({
+        id: crypto.randomUUID(),
+        reason,
+        payloadJson: JSON.stringify(payload),
+        fireAt,
+        fired: 0,
+      })
+      .run();
+
+    const currentAlarm = await this.ctx.storage.getAlarm();
+    if (!currentAlarm || fireAt < currentAlarm) {
+      await this.ctx.storage.setAlarm(fireAt);
+    }
+  }
+
+  async alarm(): Promise<void> {
+    const runtime = await this.getRuntime();
+    runtime.harness.resume();
+
+    const now = Date.now();
+    const due = this.db
+      .select()
+      .from(schema.regionAlarms)
+      .all()
+      .filter((a) => a.fired === 0 && a.fireAt <= now + 250);
+
+    for (const alarm of due) {
+      this.db
+        .update(schema.regionAlarms)
+        .set({ fired: 1 })
+        .where(eq(schema.regionAlarms.id, alarm.id))
+        .run();
+
+      const payload = JSON.parse(alarm.payloadJson) as Record<string, unknown>;
+      await runtime.submitAndWait(JSON.stringify({ event: alarm.reason, ...payload }));
+    }
+
+    const next = this.db
+      .select()
+      .from(schema.regionAlarms)
+      .all()
+      .filter((a) => a.fired === 0)
+      .sort((a, b) => a.fireAt - b.fireAt)[0];
+
+    if (next) {
+      await this.ctx.storage.setAlarm(next.fireAt);
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -98,14 +607,12 @@ export class RegionAgentDO extends DurableObject<Env> {
 
   async webSocketClose(ws: WebSocket): Promise<void> {
     const [nodeId] = this.ctx.getTags(ws);
-    if (!nodeId) return;
-    await this.markNodeOffline(nodeId, "websocket_closed");
+    if (nodeId) await this.markNodeOffline(nodeId, "websocket_closed");
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
     const [nodeId] = this.ctx.getTags(ws);
-    if (!nodeId) return;
-    await this.markNodeOffline(nodeId, "websocket_error");
+    if (nodeId) await this.markNodeOffline(nodeId, "websocket_error");
   }
 
   async markNodeOffline(nodeId: string, reason: string): Promise<void> {
@@ -117,31 +624,6 @@ export class RegionAgentDO extends DurableObject<Env> {
 
     this.recordAudit("region-agent", "crashloop-triage", "node.offline", `Node ${nodeId} offline (${reason})`);
     await this.notifyGlobalHeartbeat();
-  }
-
-  private enqueueCommand(nodeId: string, command: NodeCommand): void {
-    const now = Date.now();
-    const sockets = this.ctx.getWebSockets(nodeId);
-    const deliveredDirectly = sockets.length > 0;
-    for (const ws of sockets) {
-      try {
-        ws.send(JSON.stringify(command));
-      } catch {
-        // Fallback to queued poll delivery
-      }
-    }
-
-    this.db
-      .insert(schema.pendingCommands)
-      .values({
-        requestId: command.requestId,
-        nodeId,
-        commandJson: JSON.stringify(command),
-        status: deliveredDirectly ? "dispatched" : "pending",
-        createdAt: now,
-        updatedAt: now,
-      })
-      .run();
   }
 
   async pollPendingCommands(nodeId: string): Promise<NodeCommand[]> {
@@ -211,11 +693,7 @@ export class RegionAgentDO extends DurableObject<Env> {
     if (event.type === "heartbeat") {
       this.db
         .update(schema.nodes)
-        .set({
-          status: "online",
-          workloadsJson: JSON.stringify(event.workloads),
-          lastSeenAt: now,
-        })
+        .set({ status: "online", workloadsJson: JSON.stringify(event.workloads), lastSeenAt: now })
         .where(eq(schema.nodes.nodeId, event.nodeId))
         .run();
       await this.notifyGlobalHeartbeat();
@@ -245,545 +723,18 @@ export class RegionAgentDO extends DurableObject<Env> {
 
     if (event.type === "workload_crashed") {
       this.recordAudit(
-        "region-agent",
+        "h8s-node",
         "crashloop-triage",
         "workload.crashed",
-        `${event.workloadId} crashed on ${event.nodeId} (exit=${event.exitCode ?? "unknown"}): ${event.tailLogs.slice(-3).join(" | ")}`,
+        `${event.workloadId} crashed on ${event.nodeId} (exit=${event.exitCode ?? "unknown"})`,
       );
+      const runtime = await this.getRuntime();
+      await runtime.submitAndWait(JSON.stringify({ event: "workload_crashed", ...event }));
       await this.notifyGlobalHeartbeat();
       return { ok: true };
     }
 
     return { ok: true };
-  }
-
-  private getOnlineNodes(): NodeRecordView[] {
-    const regionId = this.getRegionIdSync();
-    return this.db
-      .select()
-      .from(schema.nodes)
-      .all()
-      .map((n) => ({
-        nodeId: n.nodeId,
-        regionId,
-        provider: n.provider as NodeRecordView["provider"],
-        ip: n.ip,
-        role: n.role as "worker" | "proxy",
-        status: n.status as "online" | "offline" | "cordoned",
-        lastSeenAt: n.lastSeenAt,
-        workloads: JSON.parse(n.workloadsJson) as WorkloadStatus[],
-      }));
-  }
-
-  private async setServiceRoutes(service: string, targets: RouteTarget[]): Promise<void> {
-    const now = Date.now();
-    this.db.delete(schema.regionRoutes).where(eq(schema.regionRoutes.service, service)).run();
-    for (const target of targets) {
-      this.db
-        .insert(schema.regionRoutes)
-        .values({
-          id: target.id,
-          service: target.service,
-          version: target.version,
-          nodeId: target.nodeId,
-          address: target.address,
-          weight: target.weight,
-          updatedAt: now,
-        })
-        .run();
-    }
-
-    // Push route update to any proxy nodes in this region.
-    const proxyNodes = this.getOnlineNodes().filter((n) => n.role === "proxy" && n.status === "online");
-    for (const proxy of proxyNodes) {
-      this.enqueueCommand(proxy.nodeId, {
-        type: "set_routes",
-        requestId: crypto.randomUUID(),
-        service,
-        targets,
-      });
-    }
-
-    // Sync routes to GlobalAgentDO via pure Workers RPC.
-    const regionId = this.getRegionIdSync();
-    const globalStub = this.env.GLOBAL_AGENT.getByName("default");
-    await globalStub.syncRegionRoutes(regionId, service, targets);
-  }
-
-  async applyRollout(directive: RegionalRolloutDirective): Promise<{ ok: true; phase: string }> {
-    const regionId = this.getRegionIdSync();
-    const now = Date.now();
-    const allNodes = this.getOnlineNodes();
-    const workerNodes = allNodes.filter((n) => n.role === "worker" && n.status === "online");
-
-    if (workerNodes.length === 0) {
-      const globalStub = this.env.GLOBAL_AGENT.getByName("default");
-      await globalStub.reportRegionRollout({
-        intentVersion: directive.intentVersion,
-        rolloutId: directive.rolloutId,
-        regionId,
-        service: directive.service,
-        candidateVersion: directive.candidateVersion,
-        status: "failed",
-        phase: "failed",
-        diagnosis: `No healthy worker nodes online in ${regionId}`,
-        evidence: [],
-        reportedAt: now,
-      });
-      return { ok: true, phase: "failed" };
-    }
-
-    // Load regional canary skill from GlobalAgentDO via Workers RPC.
-    const globalStub = this.env.GLOBAL_AGENT.getByName("default");
-    const canarySkill = await globalStub.getSkill("regional", "canary-rollout");
-    const { stages } = canarySkill
-      ? parseCanarySkillParameters(canarySkill)
-      : {
-          stages: [
-            { phase: "canary-10", baselineWeight: 90, candidateWeight: 10, soakSeconds: 20 },
-            { phase: "canary-50", baselineWeight: 50, candidateWeight: 50, soakSeconds: 20 },
-            { phase: "promoted", baselineWeight: 0, candidateWeight: 100, soakSeconds: 0 },
-          ],
-        };
-
-    // Locate any existing baseline workload in this region.
-    let baselineNode: NodeRecordView | undefined;
-    let baselineWorkload: WorkloadStatus | undefined;
-    for (const node of workerNodes) {
-      const found = node.workloads.find(
-        (w) => w.service === directive.service && w.status === "running" && w.version !== directive.candidateVersion,
-      );
-      if (found) {
-        baselineNode = node;
-        baselineWorkload = found;
-        break;
-      }
-    }
-
-    // Prefer a distinct worker node for the candidate if one is available.
-    const candidateNode =
-      workerNodes.find((n) => n.nodeId !== baselineNode?.nodeId) ?? workerNodes[0];
-    const candidatePort =
-      baselineNode && candidateNode.nodeId === baselineNode.nodeId && baselineWorkload?.port === directive.port
-        ? directive.port + 1
-        : directive.port;
-    const candidateWorkloadId = `${directive.service}@${directive.candidateVersion}`;
-
-    this.enqueueCommand(candidateNode.nodeId, {
-      type: "start_workload",
-      requestId: crypto.randomUUID(),
-      spec: {
-        id: candidateWorkloadId,
-        service: directive.service,
-        version: directive.candidateVersion,
-        command: directive.command,
-        args: directive.args,
-        env: { ...directive.env, PORT: String(candidatePort), APP_VERSION: directive.candidateVersion },
-        port: candidatePort,
-      },
-    });
-
-    const isDirectOrNoBaseline = directive.strategy === "direct" || !baselineNode || !baselineWorkload;
-    const firstStage = isDirectOrNoBaseline
-      ? { phase: "promoted", baselineWeight: 0, candidateWeight: 100, soakSeconds: 0 }
-      : stages[0];
-
-    const targets: RouteTarget[] = [];
-    if (!isDirectOrNoBaseline && baselineNode && baselineWorkload && firstStage.baselineWeight > 0) {
-      targets.push({
-        id: `${regionId}:${directive.service}:${baselineWorkload.version}`,
-        service: directive.service,
-        version: baselineWorkload.version,
-        regionId,
-        nodeId: baselineNode.nodeId,
-        address: `http://${baselineNode.ip}:${baselineWorkload.port}`,
-        weight: firstStage.baselineWeight,
-      });
-    }
-    targets.push({
-      id: `${regionId}:${directive.service}:${directive.candidateVersion}`,
-      service: directive.service,
-      version: directive.candidateVersion,
-      regionId,
-      nodeId: candidateNode.nodeId,
-      address: `http://${candidateNode.ip}:${candidatePort}`,
-      weight: firstStage.candidateWeight,
-    });
-
-    await this.setServiceRoutes(directive.service, targets);
-
-    const status = firstStage.phase === "promoted" ? "promoted" : "soaking";
-    this.db
-      .insert(schema.regionRollouts)
-      .values({
-        id: directive.rolloutId,
-        intentVersion: directive.intentVersion,
-        service: directive.service,
-        baselineVersion: baselineWorkload?.version ?? directive.baselineVersion,
-        candidateVersion: directive.candidateVersion,
-        command: directive.command,
-        argsJson: JSON.stringify(directive.args),
-        envJson: JSON.stringify(directive.env),
-        port: directive.port,
-        strategy: directive.strategy,
-        phase: firstStage.phase,
-        status,
-        candidateNode: candidateNode.nodeId,
-        candidatePort,
-        soakSeconds: directive.soakSeconds || firstStage.soakSeconds,
-        diagnosis: isDirectOrNoBaseline
-          ? `Direct deploy of ${candidateWorkloadId} on ${candidateNode.nodeId}:${candidatePort}`
-          : `Started ${firstStage.phase} (${firstStage.baselineWeight}%/${firstStage.candidateWeight}%) on ${candidateNode.nodeId}:${candidatePort}`,
-        prompt: directive.prompt ?? null,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .onConflictDoUpdate({
-        target: schema.regionRollouts.id,
-        set: {
-          phase: firstStage.phase,
-          status,
-          candidateNode: candidateNode.nodeId,
-          candidatePort,
-          updatedAt: now,
-        },
-      })
-      .run();
-
-    this.recordAudit(
-      "region-agent",
-      "canary-rollout",
-      `rollout.${firstStage.phase}`,
-      `Scheduled ${candidateWorkloadId} on ${candidateNode.nodeId}:${candidatePort} (${firstStage.baselineWeight}% baseline / ${firstStage.candidateWeight}% candidate)`,
-    );
-
-    if (status === "soaking") {
-      await this.scheduleWakeup("alarm:canary_soak", directive.soakSeconds || firstStage.soakSeconds, {
-        rolloutId: directive.rolloutId,
-      });
-      await globalStub.reportRegionRollout({
-        intentVersion: directive.intentVersion,
-        rolloutId: directive.rolloutId,
-        regionId,
-        service: directive.service,
-        candidateVersion: directive.candidateVersion,
-        status: "soaking",
-        phase: firstStage.phase,
-        diagnosis: `Soaking ${firstStage.phase} on ${candidateNode.nodeId}:${candidatePort}`,
-        evidence: [],
-        reportedAt: now,
-      });
-    } else {
-      await globalStub.reportRegionRollout({
-        intentVersion: directive.intentVersion,
-        rolloutId: directive.rolloutId,
-        regionId,
-        service: directive.service,
-        candidateVersion: directive.candidateVersion,
-        status: "promoted",
-        phase: "promoted",
-        diagnosis: `Deployed ${candidateWorkloadId} directly to ${candidateNode.nodeId}:${candidatePort}`,
-        evidence: [],
-        reportedAt: now,
-      });
-    }
-
-    return { ok: true, phase: firstStage.phase };
-  }
-
-  async scheduleWakeup(reason: string, delaySec: number, payload: Record<string, unknown>): Promise<void> {
-    const fireAt = Date.now() + Math.max(1, delaySec) * 1000;
-    this.db
-      .insert(schema.regionAlarms)
-      .values({
-        id: crypto.randomUUID(),
-        reason,
-        payloadJson: JSON.stringify(payload),
-        fireAt,
-        fired: 0,
-      })
-      .run();
-
-    const currentAlarm = await this.ctx.storage.getAlarm();
-    if (!currentAlarm || fireAt < currentAlarm) {
-      await this.ctx.storage.setAlarm(fireAt);
-    }
-  }
-
-  async alarm(): Promise<void> {
-    const now = Date.now();
-    const due = this.db
-      .select()
-      .from(schema.regionAlarms)
-      .all()
-      .filter((a) => a.fired === 0 && a.fireAt <= now + 250);
-
-    for (const alarm of due) {
-      this.db
-        .update(schema.regionAlarms)
-        .set({ fired: 1 })
-        .where(eq(schema.regionAlarms.id, alarm.id))
-        .run();
-
-      const payload = JSON.parse(alarm.payloadJson) as { rolloutId?: string };
-      if (alarm.reason === "alarm:canary_soak" && payload.rolloutId) {
-        await this.evaluateCanarySoak(payload.rolloutId);
-      }
-    }
-
-    const next = this.db
-      .select()
-      .from(schema.regionAlarms)
-      .all()
-      .filter((a) => a.fired === 0)
-      .sort((a, b) => a.fireAt - b.fireAt)[0];
-
-    if (next) {
-      await this.ctx.storage.setAlarm(next.fireAt);
-    }
-  }
-
-  /**
-   * Evaluates a canary rollout soak window using the regional `canary-rollout/SKILL.md`.
-   * Can be triggered by DO `alarm()` or explicitly by the Rewind deterministic test harness
-   * after stepping virtual cluster time (`c.advance(ms=...)`).
-   */
-  async evaluateCanarySoak(
-    rolloutId: string,
-    suppliedLogs?: { baselineLogs: string[]; candidateLogs: string[] },
-  ): Promise<{
-    phase: string;
-    status: string;
-    diagnosis: string;
-    evidence: string[];
-    usedLlm: boolean;
-  }> {
-    const regionId = this.getRegionIdSync();
-    const rollout = this.db
-      .select()
-      .from(schema.regionRollouts)
-      .where(eq(schema.regionRollouts.id, rolloutId))
-      .get();
-
-    if (!rollout) {
-      throw new Error(`Rollout ${rolloutId} not found in ${regionId}`);
-    }
-    if (rollout.status === "promoted" || rollout.status === "rolled_back" || rollout.status === "failed") {
-      return {
-        phase: rollout.phase,
-        status: rollout.status,
-        diagnosis: rollout.diagnosis ?? "Already terminal",
-        evidence: [],
-        usedLlm: false,
-      };
-    }
-
-    const globalStub = this.env.GLOBAL_AGENT.getByName("default");
-    const skill = await globalStub.getSkill("regional", "canary-rollout");
-    if (!skill) {
-      throw new Error("Missing regional skill canary-rollout");
-    }
-
-    const baselineLogs = suppliedLogs?.baselineLogs ?? this.findLatestLogsForWorkload(`${rollout.service}@${rollout.baselineVersion}`);
-    const candidateLogs = suppliedLogs?.candidateLogs ?? this.findLatestLogsForWorkload(`${rollout.service}@${rollout.candidateVersion}`);
-
-    const analysis = await evaluateCanaryLogsWithSkill({
-      env: this.env,
-      skill,
-      service: rollout.service,
-      baselineVersion: rollout.baselineVersion,
-      candidateVersion: rollout.candidateVersion,
-      phase: rollout.phase,
-      baselineLogs,
-      candidateLogs,
-    });
-
-    const now = Date.now();
-    const allNodes = this.getOnlineNodes();
-    const baselineNode = allNodes.find((n) =>
-      n.workloads.some((w) => w.service === rollout.service && w.version === rollout.baselineVersion),
-    );
-    const baselineWorkload = baselineNode?.workloads.find(
-      (w) => w.service === rollout.service && w.version === rollout.baselineVersion,
-    );
-    const candidateNode = allNodes.find((n) => n.nodeId === rollout.candidateNode);
-
-    if (!analysis.healthy) {
-      // Immediate rollback per canary-rollout/SKILL.md
-      if (baselineNode && baselineWorkload) {
-        await this.setServiceRoutes(rollout.service, [
-          {
-            id: `${regionId}:${rollout.service}:${baselineWorkload.version}`,
-            service: rollout.service,
-            version: baselineWorkload.version,
-            regionId,
-            nodeId: baselineNode.nodeId,
-            address: `http://${baselineNode.ip}:${baselineWorkload.port}`,
-            weight: 100,
-          },
-        ]);
-      }
-
-      if (rollout.candidateNode) {
-        this.enqueueCommand(rollout.candidateNode, {
-          type: "stop_workload",
-          requestId: crypto.randomUUID(),
-          workloadId: `${rollout.service}@${rollout.candidateVersion}`,
-        });
-      }
-
-      this.db
-        .update(schema.regionRollouts)
-        .set({
-          phase: "rolled_back",
-          status: "rolled_back",
-          diagnosis: analysis.diagnosis,
-          updatedAt: now,
-        })
-        .where(eq(schema.regionRollouts.id, rolloutId))
-        .run();
-
-      this.recordAudit("region-agent", "canary-rollout", "rollout.rolled_back", analysis.diagnosis);
-
-      await globalStub.reportRegionRollout({
-        intentVersion: rollout.intentVersion,
-        rolloutId: rollout.id,
-        regionId,
-        service: rollout.service,
-        candidateVersion: rollout.candidateVersion,
-        status: "rolled_back",
-        phase: "rolled_back",
-        diagnosis: analysis.diagnosis,
-        evidence: analysis.anomalies,
-        reportedAt: now,
-      });
-
-      return {
-        phase: "rolled_back",
-        status: "rolled_back",
-        diagnosis: analysis.diagnosis,
-        evidence: analysis.anomalies,
-        usedLlm: analysis.usedLlm,
-      };
-    }
-
-    // Healthy -> advance to the next stage defined in `canary-rollout/SKILL.md`.
-    const { stages } = parseCanarySkillParameters(skill);
-    const currentIndex = stages.findIndex((s) => s.phase === rollout.phase);
-    const nextStage = stages[currentIndex + 1] ?? {
-      phase: "promoted",
-      baselineWeight: 0,
-      candidateWeight: 100,
-      soakSeconds: 0,
-    };
-
-    const nextTargets: RouteTarget[] = [];
-    if (baselineNode && baselineWorkload && nextStage.baselineWeight > 0) {
-      nextTargets.push({
-        id: `${regionId}:${rollout.service}:${baselineWorkload.version}`,
-        service: rollout.service,
-        version: baselineWorkload.version,
-        regionId,
-        nodeId: baselineNode.nodeId,
-        address: `http://${baselineNode.ip}:${baselineWorkload.port}`,
-        weight: nextStage.baselineWeight,
-      });
-    }
-    if (candidateNode && rollout.candidatePort) {
-      nextTargets.push({
-        id: `${regionId}:${rollout.service}:${rollout.candidateVersion}`,
-        service: rollout.service,
-        version: rollout.candidateVersion,
-        regionId,
-        nodeId: candidateNode.nodeId,
-        address: `http://${candidateNode.ip}:${rollout.candidatePort}`,
-        weight: nextStage.candidateWeight,
-      });
-    }
-    await this.setServiceRoutes(rollout.service, nextTargets);
-
-    const promoted = nextStage.phase === "promoted" || nextStage.candidateWeight >= 100;
-    if (promoted && baselineNode && baselineWorkload) {
-      this.enqueueCommand(baselineNode.nodeId, {
-        type: "stop_workload",
-        requestId: crypto.randomUUID(),
-        workloadId: baselineWorkload.id,
-      });
-    }
-
-    const nextStatus = promoted ? "promoted" : "soaking";
-    this.db
-      .update(schema.regionRollouts)
-      .set({
-        phase: nextStage.phase,
-        status: nextStatus,
-        diagnosis: analysis.diagnosis,
-        updatedAt: now,
-      })
-      .where(eq(schema.regionRollouts.id, rolloutId))
-      .run();
-
-    this.recordAudit(
-      "region-agent",
-      "canary-rollout",
-      `rollout.${nextStage.phase}`,
-      `${analysis.diagnosis} -> advanced to ${nextStage.phase} (${nextStage.baselineWeight}%/${nextStage.candidateWeight}%)`,
-    );
-
-    if (!promoted) {
-      await this.scheduleWakeup("alarm:canary_soak", nextStage.soakSeconds || rollout.soakSeconds, {
-        rolloutId: rollout.id,
-      });
-    }
-
-    await globalStub.reportRegionRollout({
-      intentVersion: rollout.intentVersion,
-      rolloutId: rollout.id,
-      regionId,
-      service: rollout.service,
-      candidateVersion: rollout.candidateVersion,
-      status: nextStatus,
-      phase: nextStage.phase,
-      diagnosis: analysis.diagnosis,
-      evidence: [],
-      reportedAt: now,
-    });
-
-    return {
-      phase: nextStage.phase,
-      status: nextStatus,
-      diagnosis: analysis.diagnosis,
-      evidence: [],
-      usedLlm: analysis.usedLlm,
-    };
-  }
-
-  private findLatestLogsForWorkload(workloadId: string): string[] {
-    const completed = this.db
-      .select()
-      .from(schema.pendingCommands)
-      .orderBy(desc(schema.pendingCommands.updatedAt))
-      .all();
-
-    for (const row of completed) {
-      const cmd = JSON.parse(row.commandJson) as NodeCommand;
-      if (cmd.type === "fetch_logs" && cmd.workloadId === workloadId && row.resultJson) {
-        const res = JSON.parse(row.resultJson) as { logs?: string[] };
-        if (Array.isArray(res.logs)) return res.logs;
-      }
-    }
-    return [];
-  }
-
-  async requestWorkloadLogs(nodeId: string, workloadId: string, tail = 100): Promise<{ requestId: string }> {
-    const requestId = crypto.randomUUID();
-    this.enqueueCommand(nodeId, {
-      type: "fetch_logs",
-      requestId,
-      workloadId,
-      tail,
-    });
-    return { requestId };
   }
 
   private async notifyGlobalHeartbeat(): Promise<void> {
@@ -793,8 +744,7 @@ export class RegionAgentDO extends DurableObject<Env> {
     const onlineWorkers = allNodes.filter((n) => n.role === "worker" && n.status === "online");
     const runningWorkload = onlineWorkers.flatMap((n) => n.workloads).find((w) => w.status === "running");
 
-    const globalStub = this.env.GLOBAL_AGENT.getByName("default");
-    await globalStub.reportRegionHeartbeat({
+    await this.env.GLOBAL_AGENT.getByName("default").reportRegionHeartbeat({
       regionId,
       connectedNodes: onlineWorkers.length,
       activeVersion: runningWorkload?.version ?? null,

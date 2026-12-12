@@ -42,8 +42,12 @@ def http_json(url: str, method: str = "GET", body: dict[str, Any] | None = None)
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        err_body = err.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {err.code} on {method} {url}: {err_body}") from err
 
 
 def wait_for_control_plane(base_url: str, timeout_s: float = 25.0) -> None:

@@ -15,6 +15,10 @@ export interface Env {
   ANTHROPIC_API_KEY?: string;
   OPENAI_API_KEY?: string;
   GEMINI_API_KEY?: string;
+  AWS_ACCESS_KEY_ID?: string;
+  AWS_SECRET_ACCESS_KEY?: string;
+  GCP_SERVICE_ACCOUNT_JSON?: string;
+  REWIND_BRIDGE_URL?: string;
   BOUNCER_ORIGIN_KEY_SEED?: string;
 }
 
@@ -29,6 +33,10 @@ declare global {
       ANTHROPIC_API_KEY?: string;
       OPENAI_API_KEY?: string;
       GEMINI_API_KEY?: string;
+      AWS_ACCESS_KEY_ID?: string;
+      AWS_SECRET_ACCESS_KEY?: string;
+      GCP_SERVICE_ACCOUNT_JSON?: string;
+      REWIND_BRIDGE_URL?: string;
       BOUNCER_ORIGIN_KEY_SEED?: string;
     }
   }

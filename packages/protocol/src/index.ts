@@ -3,7 +3,7 @@ import { z } from "zod";
 export const CloudProviderSchema = z.enum(["rewind", "aws", "gcp", "hetzner", "baremetal"]);
 export type CloudProvider = z.infer<typeof CloudProviderSchema>;
 
-export const SkillScopeSchema = z.enum(["global", "regional"]);
+export const SkillScopeSchema = z.enum(["global", "regional", "cloud"]);
 export type SkillScope = z.infer<typeof SkillScopeSchema>;
 
 export const WorkloadSpecSchema = z.object({
@@ -233,6 +233,14 @@ export interface RegionalSnapshot {
   audit: AuditEntry[];
 }
 
+export interface AgentTranscriptEntry {
+  id: string;
+  role: "user" | "assistant" | "tool";
+  text: string;
+  toolName?: string;
+  createdAt: number;
+}
+
 export interface ClusterOverview {
   clusterId: string;
   intentVersion: number;
@@ -241,4 +249,5 @@ export interface ClusterOverview {
   skills: SkillDocument[];
   audit: AuditEntry[];
   routes: RouteTarget[];
+  transcript: AgentTranscriptEntry[];
 }

@@ -24,6 +24,10 @@ const worker = defineWorker({
     ANTHROPIC_API_KEY: bindings.secret(),
     OPENAI_API_KEY: bindings.secret(),
     GEMINI_API_KEY: bindings.secret(),
+    AWS_ACCESS_KEY_ID: bindings.secret(),
+    AWS_SECRET_ACCESS_KEY: bindings.secret(),
+    GCP_SERVICE_ACCOUNT_JSON: bindings.secret(),
+    REWIND_BRIDGE_URL: bindings.text(""),
     BOUNCER_ORIGIN_KEY_SEED: bindings.secret(),
   },
 });

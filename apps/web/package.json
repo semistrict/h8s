@@ -12,8 +12,10 @@
   },
   "dependencies": {
     "@bouncer/client": "^0.13.0",
+    "@earendil-works/chord": "^1.10.0",
     "@earendil-works/pi-ai": "^1.10.0",
     "@earendil-works/pi-durable": "^1.10.0",
+    "@earendil-works/pi-schema": "^1.10.0",
     "@h8s/protocol": "workspace:*",
     "@tanstack/react-query": "^5.90.0",
     "@tanstack/react-router": "^1.171.0",

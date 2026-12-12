@@ -1,4 +1,7 @@
 import type { SkillDocument, SkillScope } from "@h8s/protocol";
+import cloudAwsEc2Md from "../../../../skills/cloud/aws-ec2/SKILL.md?raw";
+import cloudGcpComputeMd from "../../../../skills/cloud/gcp-compute/SKILL.md?raw";
+import cloudRewindVmMd from "../../../../skills/cloud/rewind-vm/SKILL.md?raw";
 import globalFailoverMd from "../../../../skills/global/multi-cloud-failover/SKILL.md?raw";
 import globalRolloutMd from "../../../../skills/global/multi-region-rollout/SKILL.md?raw";
 import regionalCanaryMd from "../../../../skills/regional/canary-rollout/SKILL.md?raw";
@@ -26,11 +29,12 @@ export function parseSkillMarkdown(raw: string, fallbackScope: SkillScope): Skil
       const kv = line.match(/^([a-zA-Z0-9_-]+):\s*(.*)$/);
       if (!kv) continue;
       const [, key, value] = kv;
-      if (key === "name" && value.trim()) name = value.trim();
-      else if (key === "scope" && (value.trim() === "global" || value.trim() === "regional")) {
-        scope = value.trim() as SkillScope;
+      const v = value.trim();
+      if (key === "name" && v) name = v;
+      else if (key === "scope" && (v === "global" || v === "regional" || v === "cloud")) {
+        scope = v;
       } else if (key === "description") {
-        description = value.trim();
+        description = v;
       } else if (key === "triggers") {
         inTriggers = true;
       }
@@ -53,5 +57,8 @@ export function getBuiltinSkills(): SkillDocument[] {
     parseSkillMarkdown(globalFailoverMd, "global"),
     parseSkillMarkdown(regionalCanaryMd, "regional"),
     parseSkillMarkdown(regionalCrashloopMd, "regional"),
+    parseSkillMarkdown(cloudAwsEc2Md, "cloud"),
+    parseSkillMarkdown(cloudGcpComputeMd, "cloud"),
+    parseSkillMarkdown(cloudRewindVmMd, "cloud"),
   ];
 }

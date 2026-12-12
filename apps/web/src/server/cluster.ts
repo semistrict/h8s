@@ -51,6 +51,15 @@ export const deployServiceFn = createServerFn({ method: "POST" })
     return globalStub.deployService(data, auth.user?.name ?? "operator");
   });
 
+export const sendOperatorPromptFn = createServerFn({ method: "POST" })
+  .validator((prompt: string) => prompt)
+  .handler(async ({ data: prompt }): Promise<{ reply: string; usedLlm: boolean }> => {
+    const request = getRequest();
+    const auth = await getAuthUser(request, env);
+    const globalStub = env.GLOBAL_AGENT.getByName("default");
+    return globalStub.sendOperatorPrompt(prompt, auth.user?.name ?? "operator");
+  });
+
 export const upsertSkillFn = createServerFn({ method: "POST" })
   .validator((input: { scope: SkillScope; name: string; markdown: string }) => input)
   .handler(async ({ data }): Promise<SkillDocument> => {
