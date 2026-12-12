@@ -18,8 +18,11 @@ export async function handleConnections(request: Request, env: Env) {
   if (!match || !provider) return fail(404);
   if (match[2] === "callback") {
     if (request.method !== "GET") return fail(405);
-    const ok = await connections.complete(provider, url.searchParams.get("state") ?? "", url.searchParams.get("code") ?? "");
-    return redirect("/?connection=" + (ok ? provider : "failed"));
+    const params = url.searchParams;
+    const failure = await connections.complete(provider, params.get("state") ?? "", params.get("code") ?? "", params.get("error") ?? "");
+    const result = new URLSearchParams({ connection: provider });
+    if (failure) result.set("connection_error", failure);
+    return redirect("/?" + result);
   }
   if (request.method !== "POST") return fail(405);
   if (request.headers.get("origin") !== url.origin) return fail(403);

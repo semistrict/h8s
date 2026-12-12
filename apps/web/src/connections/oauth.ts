@@ -25,11 +25,15 @@ function encode(bytes: Uint8Array) {
 export type Pending = { state: string; verifier: string; expires: number };
 export type Grant = { access: string; refresh?: string; expires: number };
 
+// Allow time for account selection, MFA and switching between provider tabs.
+// This applies only to a pending consent flow, never to the provider's grants.
+const consentWindow = 60 * 60 * 1000;
+
 export async function begin(provider: Provider) {
   const { client, scope, authorize } = settings[provider];
   const verifier = encode(crypto.getRandomValues(new Uint8Array(32)));
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
-  const pending = { verifier, state: crypto.randomUUID(), expires: Date.now() + 900_000 };
+  const pending = { verifier, state: crypto.randomUUID(), expires: Date.now() + consentWindow };
   const url = new URL(authorize);
   url.search = new URLSearchParams({
     client_id: client, redirect_uri: callback(provider), response_type: "code", scope,
@@ -39,12 +43,24 @@ export async function begin(provider: Provider) {
   return { url: url.href, pending };
 }
 
-export function consume(kv: SyncKvStorage, provider: Provider, state: string) {
+export function consume(kv: SyncKvStorage, provider: Provider, state: string):
+  { verifier: string } | { error: "stale" | "expired" } {
   const key = provider + ":pending";
   const pending = kv.get<Pending>(key);
-  if (!pending || pending.state !== state) return;
+  if (!pending || pending.state !== state) return { error: "stale" };
   kv.delete(key);
-  if (pending.expires > Date.now()) return pending.verifier;
+  if (pending.expires <= Date.now()) return { error: "expired" };
+  return { verifier: pending.verifier };
+}
+
+// Keep provider response bodies, codes and credentials out of redirects and logs.
+export class ExchangeError extends Error {
+  readonly reason: "client" | "grant" | "exchange";
+
+  constructor(reason: "client" | "grant" | "exchange") {
+    super("Authorization failed");
+    this.reason = reason;
+  }
 }
 
 const tokens = z.object({
@@ -55,7 +71,7 @@ const tokens = z.object({
 export async function exchange(provider: Provider, secret: string | undefined,
   proof: { code: string; verifier: string } | { refresh: string }): Promise<Grant> {
   const { client, token } = settings[provider];
-  if (provider === "google" && !secret) throw new Error("Google client unavailable");
+  if (provider === "google" && !secret) throw new ExchangeError("client");
   const body = new URLSearchParams({ client_id: client });
   if (provider === "google") body.set("client_secret", secret!);
   if ("code" in proof) {
@@ -68,7 +84,11 @@ export async function exchange(provider: Provider, secret: string | undefined,
     body.set("refresh_token", proof.refresh);
   }
   const response = await fetch(token, { method: "POST", body, redirect: "error", signal: AbortSignal.timeout(10000) });
-  if (!response.ok) throw new Error("Authorization failed");
+  if (!response.ok) {
+    const result = z.object({ error: z.string() }).safeParse(await response.json().catch(() => null));
+    const error = result.data?.error;
+    throw new ExchangeError(error === "invalid_client" ? "client" : error === "invalid_grant" ? "grant" : "exchange");
+  }
   const data = tokens.safeParse(await response.json());
   if (!data.success) throw new Error("Invalid authorization response");
   return {

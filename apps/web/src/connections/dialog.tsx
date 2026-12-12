@@ -6,6 +6,15 @@ import { useEffect, useState } from "react";
 import type { Provider } from "./oauth";
 
 const labels = { google: "Google Cloud", cloudflare: "Cloudflare" };
+const failures = new Map([
+  ["expired", "The sign-in window expired. Choose Connect to start again."],
+  ["stale", "This sign-in link is no longer active. Use the latest tab or choose Connect again."],
+  ["denied", "Access wasn’t granted. You can reconnect when you’re ready."],
+  ["provider", "The provider couldn’t authorize this request. Check the account and app permissions."],
+  ["client", "The provider rejected the h8s client configuration. The operator needs to check the OAuth client."],
+  ["grant", "The provider rejected the authorization code. Choose Connect for a new code."],
+  ["exchange", "h8s couldn’t complete the token exchange. Choose Connect to retry."],
+]);
 type Status = { provider: Provider; connected: boolean };
 type Inventory = { items: { name: string; id: string }[]; truncated: boolean } | { error: string };
 
@@ -48,19 +57,25 @@ function Account({ provider, connected }: Status) {
 
 export function Connections() {
   const [open, setOpen] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failure, setFailure] = useState<string>();
   useEffect(() => {
     const url = new URL(location.href);
     if (!url.searchParams.has("connection")) return;
-    setFailed(url.searchParams.get("connection") === "failed");
+    const name = url.searchParams.get("connection");
+    const error = url.searchParams.get("connection_error");
+    if (name === "failed") setFailure("Connection didn’t finish. Choose Connect to try again.");
+    if ((name === "google" || name === "cloudflare") && error) {
+      setFailure(labels[name] + " — " + (failures.get(error) ?? "Connection didn’t finish."));
+    }
     setOpen(true);
     url.searchParams.delete("connection");
+    url.searchParams.delete("connection_error");
     history.replaceState(history.state, "", url);
   }, []);
   const status = useQuery({
     queryKey: ["connections"], queryFn: () => read<Status[]>(""), enabled: open, retry: false,
   });
-  return <Dialog.Root open={open} onOpenChange={value => { setOpen(value); setFailed(false); }}>
+  return <Dialog.Root open={open} onOpenChange={value => { setOpen(value); setFailure(undefined); }}>
     <Dialog.Trigger className="row" aria-label="Connections"><Plug />Connections</Dialog.Trigger>
     <Dialog.Portal>
       <Dialog.Backdrop className="fixed inset-0 z-40 bg-black/60" />
@@ -72,7 +87,7 @@ export function Connections() {
         <Dialog.Description className="mt-1 mb-5 text-sm text-neutral-400">
           App chats can list your cloud targets. Connecting won’t deploy an app.
         </Dialog.Description>
-        {failed && <p role="alert" className="pb-3 text-sm text-orange-200">Connection didn’t finish. Try again.</p>}
+        {failure && <p role="alert" className="pb-3 text-sm text-orange-200">{failure}</p>}
         {status.data?.map(item => <Account key={item.provider} {...item} />)}
         {status.isPending && <p>Loading…</p>}
         {status.error && <p role="alert">{status.error.message}</p>}

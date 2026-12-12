@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { begin, consume, exchange } from "./src/connections/oauth.ts";
+import { begin, consume, exchange, ExchangeError } from "./src/connections/oauth.ts";
 import { inventory } from "./src/connections/inventory.ts";
 
 test("connections use unique owner-bound, single-use PKCE challenges and discovery permissions", async () => {
@@ -17,12 +17,10 @@ test("connections use unique owner-bound, single-use PKCE challenges and discove
     const key = provider + ":pending";
     const store = new Map([[key, pending]]);
     const state = params.get("state");
-    assert.equal(consume(new Map(), provider, state), undefined);
-    assert.equal(consume(store, provider, (await begin(provider)).pending.state), undefined);
-    assert.equal(consume(store, provider, state), pending.verifier);
-    assert.equal(consume(store, provider, state), undefined);
-    store.set(key, { ...pending, expires: Date.now() - 1 });
-    assert.equal(consume(store, provider, state), undefined);
+    assert.deepEqual(consume(new Map(), provider, state), { error: "stale" });
+    assert.deepEqual(consume(store, provider, (await begin(provider)).pending.state), { error: "stale" });
+    assert.deepEqual(consume(store, provider, state), { verifier: pending.verifier });
+    assert.deepEqual(consume(store, provider, state), { error: "stale" });
   }
 });
 
@@ -54,5 +52,37 @@ test("inventory paginates both providers and returns only identifiers and names"
   });
   for (const [provider, ids] of [["google", ["a", "b"]], ["cloudflare", ["1", "2"]]]) {
     assert.deepEqual(await inventory(provider, "test"), { items: ids.map(id => ({ id, name: id })), truncated: false });
+  }
+});
+
+test("a long interactive sign-in can complete once, while a timed-out request is discarded", async t => {
+  const start = Date.now();
+  const clock = t.mock.method(Date, "now", () => start);
+  for (const provider of ["google", "cloudflare"]) {
+    clock.mock.mockImplementation(() => start);
+    const { pending } = await begin(provider);
+    const store = new Map([[provider + ":pending", pending]]);
+    clock.mock.mockImplementation(() => start + 17 * 60_000 + 17_000);
+    assert.deepEqual(consume(store, provider, pending.state), { verifier: pending.verifier });
+    assert.equal(store.size, 0);
+    const next = await begin(provider);
+    store.set(provider + ":pending", next.pending);
+    clock.mock.mockImplementation(() => start + 77 * 60_000 + 17_000);
+    assert.deepEqual(consume(store, provider, next.pending.state), { error: "expired" });
+    assert.equal(store.size, 0);
+  }
+});
+
+test("the token exchange reports only safe, actionable failure categories", async t => {
+  let error;
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error, error_description: "private details" }, { status: 400 }));
+  for (const [value, reason] of [["invalid_client", "client"], ["invalid_grant", "grant"], ["private details", "exchange"]]) {
+    error = value;
+    await assert.rejects(exchange("google", "test-client", { code: "test-code", verifier: "test-proof" }), err => {
+      assert.ok(err instanceof ExchangeError);
+      assert.equal(err.reason, reason);
+      assert.doesNotMatch(String(err) + JSON.stringify(err), /private details|test-client|test-code|test-proof/);
+      return true;
+    });
   }
 });

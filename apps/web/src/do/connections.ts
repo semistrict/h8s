@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../env";
-import { begin, consume, exchange, providers, type Grant, type Provider } from "../connections/oauth";
+import { begin, consume, exchange, ExchangeError, providers, type Grant, type Provider } from "../connections/oauth";
 import { inventory } from "../connections/inventory";
 
 // One instance per Bouncer subject. No RPC returns a provider credential.
@@ -20,16 +20,18 @@ export class ConnectionsDO extends DurableObject<Env> {
     return url;
   }
 
-  async complete(provider: Provider, state: string, code: string) {
-    const verifier = consume(this.store, provider, state);
-    if (!verifier || !code) return false;
+  async complete(provider: Provider, state: string, code: string, providerError: string) {
+    const attempt = consume(this.store, provider, state);
+    if ("error" in attempt) return attempt.error;
+    if (providerError === "access_denied") return "denied";
+    if (providerError || !code) return "provider";
     return this.ctx.blockConcurrencyWhile(async () => {
       try {
-        const grant = await exchange(provider, this.env.GOOGLE_CLIENT_SECRET, { code, verifier });
+        const grant = await exchange(provider, this.env.GOOGLE_CLIENT_SECRET, { code, verifier: attempt.verifier });
         this.store.put(provider, grant);
-        return true;
-      } catch {
-        return false;
+        return null;
+      } catch (error) {
+        return error instanceof ExchangeError ? error.reason : "exchange";
       }
     });
   }
