@@ -20,7 +20,7 @@ export function ToolCalls({ calls }: { calls: ToolSummary[] }) {
           return <li key={index} className={`flex items-center gap-2 py-1 ${nested ? "pl-5" : ""}`}>
             <Icon aria-label={status} className={`size-3.5 shrink-0 ${status === "running" ? "animate-spin" : status !== "done" ? "text-amber-300" : ""}`} />
             <code className="min-w-0 text-xs text-neutral-300">{name}</code>
-            {provider && <span className="text-xs">{provider === "google" ? "Google Cloud" : "Cloudflare"}</span>}
+            {provider && <span className="text-xs">{provider === "google" ? "Google Cloud" : provider === "github" ? "GitHub" : "Cloudflare"}</span>}
             {status !== "done" && <span className="text-xs">{status}</span>}
             {durationMs != null && <span className="ml-auto shrink-0 text-xs tabular-nums">
               {durationMs < 1000 ? Math.round(durationMs) + " ms" : (durationMs / 1000).toFixed(1) + " s"}

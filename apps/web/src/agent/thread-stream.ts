@@ -1,7 +1,7 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Conversation, ConversationView, LiveState } from "@earendil-works/pi-durable";
 import type { Message } from "@earendil-works/pi-ai";
-import { cloudProvider, failedOutput, type ToolSummary } from "./tool-status.ts";
+import { integrationProvider, failedOutput, type ToolSummary } from "./tool-status.ts";
 
 export type ChatMessage = { id: string; role: "user" | "assistant"; content: string; calls?: ToolSummary[] };
 export type ChatFrame = { messages: ChatMessage[]; running: boolean; activity?: string; error?: string };
@@ -51,7 +51,7 @@ function frame(view: ConversationView): ChatFrame {
           const details = message.details as { calls?: ToolSummary[] } | undefined;
           if (details?.calls?.length) children.set(call ?? summary, details.calls.map(child => ({
             name: child.name, status: child.status, durationMs: child.durationMs,
-            provider: cloudProvider(child.provider), nested: true,
+            provider: integrationProvider(child.provider), nested: true,
           })));
         }
         return;
@@ -67,7 +67,7 @@ function frame(view: ConversationView): ChatFrame {
         for (const block of message.content) {
           if (block.type !== "toolCall") continue;
           const slot = live?.tools?.find(tool => tool.callId === block.id);
-          const call: ToolSummary = { name: block.name, provider: cloudProvider(block.arguments?.provider),
+          const call: ToolSummary = { name: block.name, provider: integrationProvider(block.arguments?.provider),
             status: slot && slot.status !== "done" ? "running" : "interrupted" };
           calls.set(block.id, call);
           appendCall(String(entry.id), call);

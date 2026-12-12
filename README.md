@@ -126,11 +126,24 @@ Try “Start a specialist named Capacity to check available regions.” Later ta
 
 Hosted chat, specialists and regional agents use GPT-6.3 Astra through the OpenAI Responses API. Production requires the `OPENAI_API_KEY` Worker secret. Ask “What apps do we have?” to inspect your saved apps and the shared h8s cluster's workloads, routes, and rollout history.
 
-For calculations and data transformations, the agent can call `code_eval`. Each call runs a JavaScript function body in a fresh Dynamic Worker with no direct network access or credentials. The snippet can await up to eight reads through `env.github.listRepositories()`, `env.github.inspectRepository("semistrict/repo")`, `env.google.listProjects()`, `env.cloudflare.listAccounts()`, `env.cloudflare.listWorkers(query?, accountId?)`, `env.h8s.getApp()`, `env.h8s.listApps()` or `env.h8s.listRegions()`. Each read runs through the calling agent's own tools. Use the dedicated tools for sync and deployment. The tool accepts up to 16,384 characters of source and returns up to 16 KiB of JSON, including console output. For example, ask “Use code_eval to compute the p95 of these latencies and show the result.”
+For authenticated API reads, calculations and data transformations, the agent can call `code_eval`. Each call runs a JavaScript function body in a fresh Dynamic Worker with no direct network access or credentials. The snippet can await up to eight reads through `env.GITHUB.listRepositories()`, `env.GITHUB.inspectRepository("semistrict/repo")`, `env.GOOGLE.listProjects()`, `env.CLOUDFLARE.listAccounts()`, `env.CLOUDFLARE.listWorkers(query?, accountId?)`, `env.H8S.getApp()`, `env.H8S.listApps()` or `env.H8S.listRegions()`. Each read runs through the calling agent's own tools. Use the dedicated tools for sync and deployment. The tool accepts up to 16,384 characters of source and returns up to 16 KiB of JSON, including console output. For example, ask “Use code_eval to compute the p95 of these latencies and show the result.”
 
-For a connected production custom domain, ask about recent Worker activity or call `env.cloudflare.activity({view: "metrics", minutes: 30})`. The available views are `logs`, `errors`, `metrics` and `deployments`. h8s checks the hostname against the owner's Cloudflare routes on each request. Events exclude raw text and request data. Counts and CPU timings reflect stored fetch logs over up to 24 hours and may be sampled. History returns the latest ten deployments. App chats with an OpenAI key can use `web_search` for public research with citations. Search queries go to OpenAI.
+The app agent can use `.get(path, query?)` to call JSON endpoints with the owner's existing grants. Cloudflare paths are relative to `https://api.cloudflare.com/client/v4`, GitHub paths are under `/repos/owner/repo` for selected repositories, and Google paths are relative to `https://cloudresourcemanager.googleapis.com`. The second argument is a flat object of query parameters. The result is the provider JSON body or an object with `error` and an optional `status`. Use smaller pages for responses over 512 KiB. Credentials stay in the connection object. Redirects, custom headers and arbitrary origins are unavailable.
 
-A separate SQLite-backed `AuditDO` receives request, tool, model, monitoring and regional activity over Workers RPC. App admins can read the newest 100 events at `GET /api/audit` and page backward with `?before=<seq>`. The audit trail stores identifiers, outcomes and usage, including a SHA-256 digest for code evaluations. It excludes chat bodies, source code, credentials and raw provider output. Entries currently have no automatic expiration.
+```js
+const accounts = await env.CLOUDFLARE.get("/accounts", { per_page: 5 })
+const commits = await env.GITHUB.get("/repos/semistrict/h8s/commits", { per_page: 3 })
+const projects = await env.GOOGLE.get("/v3/projects:search", { pageSize: 10 })
+return {
+  accounts: accounts.result?.length ?? accounts.error,
+  revisions: Array.isArray(commits) ? commits.map(c => c.sha.slice(0, 7)) : commits.error,
+  projects: projects.projects?.length ?? projects.error
+}
+```
+
+For a connected production custom domain, ask about recent Worker activity or call `env.CLOUDFLARE.activity({view: "metrics", minutes: 30})`. The available views are `logs`, `errors`, `metrics` and `deployments`. h8s checks the hostname against the owner's Cloudflare routes on each request. Events exclude raw text and request data. Counts and CPU timings reflect stored fetch logs over up to 24 hours and may be sampled. History returns the latest ten deployments. App chats with an OpenAI key can use `web_search` for public research with citations. Search queries go to OpenAI.
+
+A separate SQLite-backed `AuditDO` receives request, tool, model, monitoring and regional activity over Workers RPC. App admins can read the newest 100 events at `GET /api/audit` and page backward with `?before=<seq>`. The audit trail stores identifiers, outcomes and usage, including SHA-256 digests of evaluated code and API paths without query strings, the provider, and response status. It excludes chat bodies, source code, credentials and raw provider output. Entries currently have no automatic expiration.
 
 Local development and Rewind default to the deterministic simulator without provider keys. Use `H8S_LIVE_AI=1 pnpm dev` to test against Workers AI and the hosted Git repository. Live requests count toward the Cloudflare account's usage.
 

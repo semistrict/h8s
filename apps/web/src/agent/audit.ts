@@ -1,7 +1,12 @@
 import { GenerationTask, ToolTask, hook } from "@earendil-works/pi-durable";
 import { audit, type AuditContext } from "../audit";
 import type { Env } from "../env";
-import { cloudProvider, failedOutput } from "./tool-status";
+import { integrationProvider, failedOutput } from "./tool-status";
+
+async function digest(value: string) {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+}
 
 // Hooks cover all registered tools, including nested integration calls and
 // failed validation. Each replay gets a new row with the original call ID.
@@ -23,18 +28,23 @@ export function auditHooks(env: Env, actor: (conversation: number) => AuditConte
     hook(ToolTask, {
       async beforeTool(call, api) {
         const code = call.name === "code_eval" && call.arguments.code;
-        const codeHash = typeof code === "string"
-          ? Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(code))),
-            byte => byte.toString(16).padStart(2, "0")).join("") : undefined;
+        const codeHash = typeof code === "string" ? await digest(code) : undefined;
+        const path = call.name === "integration_get" && call.arguments.path;
+        const pathHash = typeof path === "string" ? await digest(path.split("?")[0]) : undefined;
         const provider = call.name === "web_search" ? "openai"
           : call.name === "list_cloudflare_workers" || call.name === "get_cloudflare_activity" ? "cloudflare"
-          : cloudProvider(call.arguments.provider);
+          : integrationProvider(call.arguments.provider);
         await audit(env, { ...actor(api.conversationId), action: "tool." + call.name, outcome: "started",
-          correlation: call.id, parent: call.parent?.callId, codeHash, provider });
+          correlation: call.id, parent: call.parent?.callId, codeHash, pathHash, provider });
         return undefined;
       },
       async afterTool(call, result, api) {
-        await audit(env, { ...actor(api.conversationId), action: "tool." + call.name, outcome: result.isError || failedOutput(result.output) ? "failed" : "ok",
+        const read = call.name === "integration_get";
+        const status = read ? (result.details as { status?: number } | undefined)?.status : undefined;
+        const failed = result.isError || failedOutput(result.output);
+        await audit(env, { ...actor(api.conversationId), action: "tool." + call.name,
+          outcome: status === 401 || status === 403 ? "denied" : failed ? "failed" : "ok",
+          provider: read ? integrationProvider(call.arguments.provider) : undefined, status,
           correlation: call.id, parent: call.parent?.callId });
         return undefined;
       },

@@ -19,6 +19,10 @@ test("a real agent turn audits nested integrations through a separate SQLite obj
         import { handleThreads } from "./src/server/threads";
         import { auditRequest, readAudit } from "./src/server/audit";
         export class ConnectionsDO extends DurableObject {
+          getJSON(request) {
+            if (request.provider === "github") return { status: 403, error: "No access" };
+            return { status: 200, data: { owner: this.ctx.id.name, provider: request.provider, data: "private body" } };
+          }
           list(provider) { return {items: [{name: this.ctx.id.name, id: provider}]}; }
         }
         export default {
@@ -45,7 +49,7 @@ test("a real agent turn audits nested integrations through a separate SQLite obj
             return ctx => {
               const output = ctx.messages.find(m => m.role === "toolResult");
               if (output) return fauxAssistantMessage([fauxText(output.content[0].text)]);
-              const code = 'const privateMarker = 1; return (await env.google.listProjects()).items[0];';
+              const code = 'const privateMarker = 1; const c = await env.CLOUDFLARE.get("/accounts?name=private-filter"); const g = await env.GITHUB.get("/repos/org/repo"); return [c.owner,c.provider,g.status,(await env.GOOGLE.listProjects()).items[0]];';
               return fauxAssistantMessage([fauxToolCall("code_eval", {code})], {stopReason:"toolUse"});
             };
           }
@@ -78,9 +82,12 @@ test("a real agent turn audits nested integrations through a separate SQLite obj
   }, []);
   const tools = timeline.flatMap(m => m.calls ?? []);
   assert.deepEqual(tools.map(c => [c.name, c.status, !!c.nested]), [
-    ["code_eval", "done", false], ["list_cloud_targets", "done", true],
+    ["code_eval", "done", false], ["integration_get", "done", true], ["integration_get", "failed", true],
+    ["list_cloud_targets", "done", true],
   ]);
-  assert.equal(tools[1].provider, "google");
+  assert.deepEqual(tools.slice(1).map(c => c.provider), ["cloudflare", "github", "google"]);
+  assert.match(stream, /403/);
+  assert.doesNotMatch(stream, /private-filter|private body/);
   assert.doesNotMatch(stream, /privateMarker|listProjects/);
   assert.equal((await call("audit?code=private-query", { headers: { viewer: "true" } })).status, 403);
   const rows = await (await call("audit")).json();
@@ -91,7 +98,12 @@ test("a real agent turn audits nested integrations through a separate SQLite obj
   const script = events.find(r => r.action === "tool.code_eval" && r.outcome === "started");
   assert.match(script.codeHash, /^[a-f0-9]{64}$/);
   assert.ok(events.some(r => r.action === "tool.list_cloud_targets" && r.parent === script.correlation && r.outcome === "ok"));
-  assert.doesNotMatch(JSON.stringify(rows), /sensitive prompt|privateMarker|private-query|listProjects/);
+  const reads = events.filter(r => r.action === "tool.integration_get" && r.parent === script.correlation);
+  assert.equal(reads.length, 4);
+  assert.ok(reads.some(r => r.provider === "github" && r.status === 403 && r.outcome === "denied"));
+  assert.ok(reads.some(r => r.provider === "cloudflare" && r.status === 200 && r.outcome === "ok"));
+  assert.ok(reads.filter(r => r.outcome === "started").every(r => /^[a-f0-9]{64}$/.test(r.pathHash)));
+  assert.doesNotMatch(JSON.stringify(rows), /sensitive prompt|privateMarker|private-query|listProjects|private-filter|private body|accounts|repos\/org/);
   const older = await (await call("audit?before=" + script.seq)).json();
   assert.ok(older.length && older.every(r => r.seq < script.seq));
 });

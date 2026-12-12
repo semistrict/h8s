@@ -1,6 +1,7 @@
 import { RpcTarget, type WorkerEntrypoint } from "cloudflare:workers";
 import type { Context } from "@earendil-works/chord/context";
 import { defineTool, type ToolExecutionApi } from "@earendil-works/pi-durable";
+import { apiRead } from "../connections/api-get";
 import { activityRequest } from "../connections/worker-activity";
 import { toolFailed, type ToolSummary } from "./tool-status";
 import { z } from "zod";
@@ -44,6 +45,11 @@ class Integrations extends RpcTarget {
     }
   }
 
+  async get(provider: string, path: string) {
+    const args = apiRead.parse({ provider, path });
+    const result = await this.#call("integration_get", args) as { data?: unknown; error?: string; status?: number };
+    return result.error ? result : result.data;
+  }
   listRepositories() { return this.#call("list_repositories"); }
   listProjects() { return this.#call("list_cloud_targets", { provider: "google" }); }
   listAccounts() { return this.#call("list_cloud_targets", { provider: "cloudflare" }); }
@@ -75,13 +81,23 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import run from "./snippet.js";
 export default class extends WorkerEntrypoint {
   async run(api) {
-    const env = {
-      github: { listRepositories: () => api.listRepositories(), inspectRepository: repo => api.inspectRepository(repo) },
-      google: { listProjects: () => api.listProjects() },
-      cloudflare: { listAccounts: () => api.listAccounts(), listWorkers: (query, accountId) => api.listWorkers(query, accountId),
-        activity: input => api.workerActivity(input) },
-      h8s: { getApp: () => api.getApp(), listApps: () => api.listApps(), listRegions: () => api.listRegions() },
+    const get = provider => (path, query) => {
+      if (typeof path !== "string") throw new Error("Expected an API path");
+      if (query !== undefined) {
+        const params = new URLSearchParams(query).toString();
+        if (params) path += (path.includes("?") ? "&" : "?") + params;
+      }
+      return api.get(provider, path);
     };
+    const env = {
+      GITHUB: { get: get("github"), listRepositories: () => api.listRepositories(), inspectRepository: repo => api.inspectRepository(repo) },
+      GOOGLE: { get: get("google"), listProjects: () => api.listProjects() },
+      CLOUDFLARE: { get: get("cloudflare"), listAccounts: () => api.listAccounts(), listWorkers: (query, accountId) => api.listWorkers(query, accountId),
+        activity: input => api.workerActivity(input) },
+      H8S: { getApp: () => api.getApp(), listApps: () => api.listApps(), listRegions: () => api.listRegions() },
+    };
+    // Keep earlier snippets replayable without advertising duplicate bindings.
+    for (const name of Object.keys(env)) Object.defineProperty(env, name.toLowerCase(), { value: env[name] });
     const logs = [];
     let remaining = 4096;
     const log = (...args) => {
@@ -109,10 +125,12 @@ export function codeEvalTool(loader: WorkerLoader) {
     description: [
       "Run a JavaScript async function body in a fresh isolated Worker. Use return for JSON, console.log for diagnostics.",
       "Await up to eight read-only calls using the current app's integrations. Inventory returns {items:[{id,name}],truncated} or {error}.",
-      "env.github.listRepositories(), env.github.inspectRepository('semistrict/repo'), env.google.listProjects(), env.cloudflare.listAccounts(),",
-      "env.cloudflare.listWorkers(query?, accountId?) returns {items:[{name,modified,domains:[{hostname,environment}]}],truncated,warning?} or {error}.",
-      "env.cloudflare.activity({view, minutes?, accountId?}) for the connected site. view is logs, errors, metrics or deployments.",
-      "env.h8s.getApp(), env.h8s.listApps(), env.h8s.listRegions(). No raw network, packages, filesystem or secrets. Keep output under 16 KiB.",
+      "Authenticated JSON GET: env.CLOUDFLARE.get('/accounts'), env.GITHUB.get('/repos/semistrict/h8s/commits', {per_page:5}), env.GOOGLE.get('/v3/projects:search').",
+      "Use any relative GET path under Cloudflare /client/v4, GitHub /repos/owner/repo for selected repos, or Google Cloud Resource Manager. Optional second argument is query params. Returns parsed JSON or {error,status}. Use pagination for responses over 512 KiB.",
+      "env.GITHUB.listRepositories(), env.GITHUB.inspectRepository('semistrict/repo'), env.GOOGLE.listProjects(), env.CLOUDFLARE.listAccounts(),",
+      "env.CLOUDFLARE.listWorkers(query?, accountId?) returns {items:[{name,modified,domains:[{hostname,environment}]}],truncated,warning?} or {error}.",
+      "env.CLOUDFLARE.activity({view, minutes?, accountId?}) for the connected site. view is logs, errors, metrics or deployments.",
+      "env.H8S.getApp(), env.H8S.listApps(), env.H8S.listRegions(). No raw network, packages, filesystem or secrets. Keep output under 16 KiB.",
     ].join(" "),
     parameters: {
       type: "object", additionalProperties: false,

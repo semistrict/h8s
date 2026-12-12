@@ -16,7 +16,7 @@ test("code_eval runs isolated JavaScript with bounded output and scoped RPC bind
             const tool = codeEvalTool(env.CODE_LOADER);
             const result = await tool.execute({ code: await request.text() }, {
               async executeTool(name, args) {
-                return { structuredOutput: JSON.stringify({ name, args }) };
+                return { structuredOutput: JSON.stringify(name === "integration_get" ? { status: 200, data: args } : { name, args }) };
               },
             });
             return new Response(result.output[0].text);
@@ -46,6 +46,20 @@ test("code_eval runs isolated JavaScript with bounded output and scoped RPC bind
     { ok: true, result: { value: 42 }, logs: ["total 42"] });
   assert.deepEqual(await run("return [typeof globalThis.x, typeof env, typeof HOST_ONLY];"),
     { ok: true, result: ["undefined", "object", "undefined"], logs: [] });
+  const reads = await run(`return Promise.all([
+    env.CLOUDFLARE.get("/accounts", {per_page:5}),
+    env.GOOGLE.get("/v3/projects:search", {query:"name:demo"}),
+    env.GITHUB.get("/repos/semistrict/demo/commits?per_page=3", {page:2}),
+    env.H8S.listApps()
+  ])`);
+  assert.deepEqual(reads.result, [
+    { provider: "cloudflare", path: "/accounts?per_page=5" },
+    { provider: "google", path: "/v3/projects:search?query=name%3Ademo" },
+    { provider: "github", path: "/repos/semistrict/demo/commits?per_page=3&page=2" },
+    { name: "list_apps", args: {} },
+  ]);
+  assert.equal((await run("return env.GITHUB.post('/repos/semistrict/demo')")).ok, false);
+  assert.match((await run('for (let i=0;i<9;i++) await env.GOOGLE.get("/v1/projects");')).error, /limit exceeded/);
   const calls = await run(`return await Promise.all([
     env.github.listRepositories(), env.google.listProjects(), env.cloudflare.listAccounts(),
     env.github.inspectRepository("semistrict/demo"), env.h8s.getApp(), env.cloudflare.listWorkers("demo"),

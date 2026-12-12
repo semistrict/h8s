@@ -24,6 +24,6 @@ export type ToolSummary = {
   nested?: boolean;
 };
 
-export function cloudProvider(value: unknown) {
-  return value === "cloudflare" || value === "google" ? value : undefined;
+export function integrationProvider(value: unknown) {
+  return value === "cloudflare" || value === "google" || value === "github" ? value : undefined;
 }

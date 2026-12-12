@@ -4,6 +4,7 @@ import { begin, consume, exchange, ExchangeError, providers, type Grant, type Pr
 import { githubArchive, githubInventory, isOwner, syncFork } from "../connections/github";
 import { githubRepo, inspectRepository } from "../apps/source";
 import { workerActivity, type ActivityRequest } from "../connections/worker-activity";
+import { apiGet, apiRead, type ApiRead } from "../connections/api-get";
 import { inventory, workerInventory } from "../connections/inventory";
 
 // One instance per Bouncer subject. No RPC returns a provider credential.
@@ -64,6 +65,13 @@ export class ConnectionsDO extends DurableObject<Env> {
         return;
       }
     });
+  }
+
+  async getJSON(input: ApiRead) {
+    const request = apiRead.parse(input);
+    const grant = await this.#grant(request.provider);
+    if (!grant) return { status: 401, error: "Reconnect " + request.provider + " in Connections." };
+    return apiGet(grant.access, request);
   }
 
   async list(provider: Provider) {

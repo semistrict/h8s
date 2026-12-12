@@ -52,7 +52,7 @@ export async function githubInventory(access: string) {
 
 // A GitHub user grant can also read public repositories outside the installation.
 // Only use it for repository IDs explicitly returned by the private installation.
-async function selected(access: string, name: string) {
+export async function selected(access: string, name: string) {
   const listing = await githubInventory(access);
   return listing.items?.find(repo => repo.name.toLowerCase() === name.toLowerCase());
 }

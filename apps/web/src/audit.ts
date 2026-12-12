@@ -20,6 +20,7 @@ export type AuditEvent = AuditContext & {
   inputTokens?: number;
   outputTokens?: number;
   codeHash?: string;
+  pathHash?: string;
   status?: number;
   durationMs?: number;
 };
