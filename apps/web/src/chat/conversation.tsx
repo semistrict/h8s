@@ -1,11 +1,12 @@
 import { AssistantRuntimeProvider, ComposerPrimitive as Composer, MessagePrimitive as Message,
-  ThreadPrimitive as Thread, useExternalStoreRuntime, ActionBarPrimitive } from "@assistant-ui/react";
+  ThreadPrimitive as Thread, useExternalStoreRuntime, useAuiState, ActionBarPrimitive } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import { Button } from "@base-ui/react/button";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, Check, Copy, Layers3, Square } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { ChatFrame, ChatMessage } from "../agent/thread-stream";
+import { ToolCalls } from "./tool-calls";
 import { post, readThread } from "./api";
 
 function UserMessage() {
@@ -19,6 +20,8 @@ function Markdown() {
 }
 
 function Reply() {
+  const calls = useAuiState(state => state.message.metadata.custom.calls) as ChatMessage["calls"];
+  if (calls) return <Message.Root><ToolCalls calls={calls} /></Message.Root>;
   return <Message.Root className="group">
     <Message.Parts components={{ Text: Markdown }} />
     <ActionBarPrimitive.Copy aria-label="Copy response" className="icon mt-2 -ml-2 text-neutral-500">
@@ -27,7 +30,9 @@ function Reply() {
   </Message.Root>;
 }
 
-const convertMessage = (message: ChatMessage) => message;
+const convertMessage = (message: ChatMessage) => message.calls
+  ? { ...message, metadata: { custom: { calls: message.calls } } }
+  : message;
 
 export function Conversation({ id, cursor, appName, readOnly, shareWith, orgName, onCreated }: {
   id?: string; cursor?: string; appName?: string; readOnly: boolean; shareWith?: string; orgName?: string; onCreated: (id: string) => void;

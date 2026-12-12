@@ -1,6 +1,7 @@
 import { RpcTarget, type WorkerEntrypoint } from "cloudflare:workers";
 import type { Context } from "@earendil-works/chord/context";
 import { defineTool, type ToolExecutionApi } from "@earendil-works/pi-durable";
+import { toolFailed, type ToolSummary } from "./tool-status";
 import { z } from "zod";
 
 const maxSource = 16_384;
@@ -12,19 +13,33 @@ const input = z.strictObject({ code: z.string().trim().min(1).max(maxSource) });
 class Integrations extends RpcTarget {
   #api: ToolExecutionApi;
   #context: Context;
-  #remaining = 8;
+  #calls: ToolSummary[];
 
-  constructor(api: ToolExecutionApi, context: Context) {
+  constructor(api: ToolExecutionApi, context: Context, calls: ToolSummary[]) {
     super();
+    this.#calls = calls;
     this.#api = api;
     this.#context = context;
   }
 
   async #call(name: string, args: Record<string, string> = {}) {
-    if (--this.#remaining < 0) throw new Error("Integration call limit exceeded");
-    const result = await this.#api.executeTool(name, args, this.#context);
-    if (result.isError || typeof result.structuredOutput !== "string") throw new Error("Integration unavailable");
-    return JSON.parse(result.structuredOutput) as unknown;
+    if (this.#calls.length >= 8) throw new Error("Integration call limit exceeded");
+    const call: ToolSummary = { name, status: "interrupted" };
+    if (args.provider) call.provider = args.provider;
+    this.#calls.push(call);
+    const started = Date.now();
+    try {
+      const result = await this.#api.executeTool(name, args, this.#context);
+      if (result.isError || typeof result.structuredOutput !== "string") throw new Error("Integration unavailable");
+      const value: unknown = JSON.parse(result.structuredOutput);
+      call.status = toolFailed(value) ? "failed" : "done";
+      return value;
+    } catch (error) {
+      call.status = "failed";
+      throw error;
+    } finally {
+      call.durationMs = Date.now() - started;
+    }
   }
 
   listRepositories() { return this.#call("list_repositories"); }
@@ -91,6 +106,7 @@ export function codeEvalTool(loader: WorkerLoader) {
       required: ["code"],
     },
     execute: async (args, api, context) => {
+      const calls: ToolSummary[] = [];
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         const { code } = input.parse(args);
@@ -107,7 +123,7 @@ export function codeEvalTool(loader: WorkerLoader) {
           limits: { cpuMs: 100, subRequests: 8 },
         });
         const text = await Promise.race([
-          worker.getEntrypoint<Runner>().run(new Integrations(api, context)),
+          worker.getEntrypoint<Runner>().run(new Integrations(api, context, calls)),
           new Promise<never>((_, reject) => {
             timer = setTimeout(() => reject(new Error("Code evaluation timed out")), 30_000);
           }),
@@ -115,10 +131,10 @@ export function codeEvalTool(loader: WorkerLoader) {
         if (typeof text !== "string" || new TextEncoder().encode(text).length > maxOutput) {
           throw new Error("Output exceeds 16 KiB. Return a smaller summary.");
         }
-        return { isError: !JSON.parse(text).ok, output: [{ type: "text" as const, text }] };
+        return { details: { calls }, isError: !JSON.parse(text).ok, output: [{ type: "text" as const, text }] };
       } catch (error) {
         const text = JSON.stringify({ ok: false, error: String(error).slice(0, 1024) });
-        return { isError: true, output: [{ type: "text" as const, text }] };
+        return { details: { calls }, isError: true, output: [{ type: "text" as const, text }] };
       } finally {
         clearTimeout(timer);
       }

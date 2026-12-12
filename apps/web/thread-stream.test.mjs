@@ -88,3 +88,44 @@ test("a withdrawn share stops a live watch before publishing another frame", asy
   assert.equal(frame.running, true);
   assert.ok(stopped);
 });
+
+test("tool groups keep order, settle in place and expose only safe status fields", async t => {
+  const entries = [
+    { id: 1, model: [{ role: "user", content: "Check accounts" }] },
+    { id: 2, model: [{ role: "assistant", content: [
+      { type: "toolCall", id: "first", name: "list_cloud_targets", arguments: { provider: "cloudflare", other: "private" } },
+      { type: "toolCall", id: "second", name: "get_app", arguments: { provider: "private" } },
+    ] }] },
+  ];
+  const results = [
+    { id: 3, model: [{ role: "toolResult", toolName: "get_app", toolCallId: "second", durationMs: 15,
+      content: [{ type: "text", text: "private" }] }] },
+    { id: 4, model: [{ role: "toolResult", toolName: "list_cloud_targets", toolCallId: "first",
+      content: [{ type: "text", text: '{"error":"private"}' }] }] },
+  ];
+  const stream = await threadStream({ watch: async () => ({
+    value: { entries, docs: { "pi.live": { run: {}, tools: [
+      { callId: "first", name: "list_cloud_targets", status: "running" },
+      { callId: "second", name: "get_app", status: "running" },
+    ] } } },
+    closed: new Promise(() => {}),
+    async start(listener) {
+      await listener({ kind: "value", value: { entries: [...entries, ...results,
+        { id: 5, model: [{ role: "assistant", content: "Done" }] },
+      ], docs: {} } });
+    },
+    async stop() {},
+  }) });
+  t.mock.method(globalThis, "fetch", async () => new Response(stream));
+  const frames = [];
+  await readThread("app", new AbortController().signal, frame => frames.push(frame));
+  const [before, after] = frames.map(frame => frame.messages);
+  assert.equal(before[1].id, after[1].id);
+  assert.deepEqual(before[1].calls.map(c => c.status), ["running", "running"]);
+  assert.deepEqual(after[1].calls, [
+    { name: "list_cloud_targets", provider: "cloudflare", status: "failed" },
+    { name: "get_app", status: "done", durationMs: 15 },
+  ]);
+  assert.equal(after[2].content, "Done");
+  assert.doesNotMatch(JSON.stringify(frames), /private/);
+});

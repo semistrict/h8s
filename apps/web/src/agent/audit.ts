@@ -1,18 +1,7 @@
-import { GenerationTask, ToolTask, hook, type ToolExecutionResult } from "@earendil-works/pi-durable";
+import { GenerationTask, ToolTask, hook } from "@earendil-works/pi-durable";
 import { audit, type AuditContext } from "../audit";
 import type { Env } from "../env";
-
-function failed(result: ToolExecutionResult) {
-  if (result.isError) return true;
-  const part = result.output?.[0];
-  if (part?.type !== "text" || !part.text.startsWith("{")) return false;
-  try {
-    const value = JSON.parse(part.text);
-    return !!(value.error || value.inspectionFailed || value.ok === false || value.started === false);
-  } catch {
-    return false;
-  }
-}
+import { cloudProvider, failedOutput } from "./tool-status";
 
 // Hooks cover all registered tools, including nested integration calls and
 // failed validation. Each replay gets a new row with the original call ID.
@@ -37,14 +26,13 @@ export function auditHooks(env: Env, actor: (conversation: number) => AuditConte
         const codeHash = typeof code === "string"
           ? Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(code))),
             byte => byte.toString(16).padStart(2, "0")).join("") : undefined;
-        const target = call.arguments.provider;
-        const provider = target === "google" || target === "cloudflare" ? target : undefined;
+        const provider = cloudProvider(call.arguments.provider);
         await audit(env, { ...actor(api.conversationId), action: "tool." + call.name, outcome: "started",
           correlation: call.id, parent: call.parent?.callId, codeHash, provider });
         return undefined;
       },
       async afterTool(call, result, api) {
-        await audit(env, { ...actor(api.conversationId), action: "tool." + call.name, outcome: failed(result) ? "failed" : "ok",
+        await audit(env, { ...actor(api.conversationId), action: "tool." + call.name, outcome: result.isError || failedOutput(result.output) ? "failed" : "ok",
           correlation: call.id, parent: call.parent?.callId });
         return undefined;
       },

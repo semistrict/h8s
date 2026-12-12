@@ -72,6 +72,16 @@ test("a real agent turn audits nested integrations through a separate SQLite obj
   const stream = await (await call("threads?id=" + id)).text();
   assert.match(stream, /owner/);
   assert.match(stream, /google/);
+  const timeline = stream.trim().split("\n").reduce((items, line) => {
+    const { keep, messages } = JSON.parse(line);
+    return [...items.slice(0, keep), ...messages];
+  }, []);
+  const tools = timeline.flatMap(m => m.calls ?? []);
+  assert.deepEqual(tools.map(c => [c.name, c.status, !!c.nested]), [
+    ["code_eval", "done", false], ["list_cloud_targets", "done", true],
+  ]);
+  assert.equal(tools[1].provider, "google");
+  assert.doesNotMatch(stream, /privateMarker|listProjects/);
   assert.equal((await call("audit?code=private-query", { headers: { viewer: "true" } })).status, 403);
   const rows = await (await call("audit")).json();
   assert.ok(rows.some(r => r.action === "audit.read" && r.actor === "reader" && r.outcome === "denied"));
