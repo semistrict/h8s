@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build & runtime outputs
+dist/
+build/
+.wrangler/
+.mf/
+target/
+bin/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+.dev.vars
+
+# Rewind / local test artifacts
+*.rwd
+*.pcap
+.rewind/
+
+# OS / Editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
