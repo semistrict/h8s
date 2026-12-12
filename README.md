@@ -2,31 +2,59 @@
 
 > **Multi-region, multi-cloud orchestration, powered by confident guesses and Markdown.**
 
-`hallucin8s` replaces the brain of Kubernetes (`kube-apiserver`, `kube-scheduler`, `kube-controller-manager`, `etcd`, CRDs, and operators) with an AI control plane living in **Cloudflare Durable Objects**, where advanced operational behaviors—canary rollouts, log-driven rollback, cross-cloud failover, crashloop triage—are implemented **purely as Markdown skills**.
+`hallucin8s` replaces the brain of Kubernetes (`kube-apiserver`, `kube-scheduler`, `kube-controller-manager`, `etcd`, CRDs, and Go operators) with a two-tier AI control plane on **Cloudflare Durable Objects**, where advanced operational behaviors—progressive canary rollouts, log-driven rollback, crashloop triage, and cross-cloud failover—are implemented **purely as Markdown skills**.
 
-## The Idea
+## Stack
 
-In Kubernetes, adding progressive canary rollouts with automated log analysis and rollback requires tens of thousands of lines of Go controllers, CRDs, metrics adapters, and service-mesh plumbing.
+- **Control Plane (`apps/web`)**: Two-tier Cloudflare Durable Objects (`GlobalAgentDO` + per-region `RegionAgentDO`) configured with **`cf` CLI (`cloudflare.config.ts`)**, communicating exclusively via **Workers RPC**.
+- **Storage**: SQLite-backed Durable Objects managed by **Drizzle ORM (`drizzle-orm/durable-sqlite`) + Drizzle Kit** migrations, alongside **`@earendil-works/pi-durable`** (`pi_` prefixed SQLite tables) for crash-safe durable agent state.
+- **UI (`apps/web`)**: **TanStack Start + React 19 + React Compiler (`@rolldown/plugin-babel` + `reactCompilerPreset`) + Vite 8 + Tailwind CSS v4**, calling DOs directly via Workers RPC in server functions.
+- **Auth**: **Bouncer (`@bouncer/client`)** post-quantum (`ML-DSA-65`) OIDC login (falls back to a local dev operator when `BOUNCER_ORIGIN_KEY_SEED` is unset).
+- **Per-Node Daemon (`node/`)**: Static **Rust** binaries (`h8s-node`, `demo-app`, cross-compiled to `aarch64-unknown-linux-musl`) with process supervision, in-memory log ring buffers, built-in GCD weighted HTTP canary proxy, and dual transport (`rewind` / `ws`).
+- **Operators (`skills/`)**: Pure Markdown (`SKILL.md`) files stored and live-editable in `GlobalAgentDO`.
+- **Deterministic Multi-Region Testing (`test/rewind/`)**: 5-VM Linux cluster on Apple Silicon HVF via [Rewind VM](https://github.com/fzakaria/rewindvm) (`ClusterService` gRPC + `http://rewind` signals/barriers + snapshots).
 
-In `hallucin8s`:
-- **Control Plane = Two-tier Cloudflare Durable Objects** (`GlobalAgent` + per-region `RegionAgent`s using SQLite, Alarms, DO-to-DO RPC, and hibernatable WebSockets).
-- **Operators = `skills/**/*.md`** (plain Markdown files loaded on demand—no bespoke controller code per feature).
-- **Compute = Any cloud or bare metal** (EC2, GCE, Hetzner, or local deterministic Linux VMs via [Rewind VM](https://github.com/fzakaria/rewindvm)). Worker nodes connect **outbound** over WebSocket to their regional Durable Object—no inbound ports, VPNs, or cross-cloud `etcd` quorum.
-- **Local Testing = Deterministic Time-Travel** via Rewind VM (`ClusterService` gRPC): simulate multi-region latencies, network partitions, crashes, and buggy canaries locally, checkpoint before faults, edit a `.md` skill, rewind in RAM, and re-run.
+## Quickstart
 
-## Architecture
+```bash
+# Install JS workspace deps (pnpm monorepo)
+pnpm install
 
-See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full design of the two-tier DO hierarchy, the minimal kernel primitives, the Markdown skill runtime, and the Rewind VM local test harness.
+# Regenerate Drizzle SQLite DO migrations after schema changes
+pnpm db:generate
 
-## Planned Layout
+# Typecheck & build via cf CLI
+pnpm typecheck
+pnpm --filter @h8s/web build
+
+# Cross-compile static Linux ARM64 Rust node binaries (~580 KB)
+pnpm node:build:linux
+
+# Run local Cloudflare control plane + TanStack Start UI
+pnpm dev
+
+# Run full 5-VM deterministic multi-region canary + regional blackout simulation on Mac HVF
+pnpm sim:canary
+```
+
+## Layout
 
 ```text
 hallucin8s/
-├── control-plane/      # Cloudflare Worker + GlobalAgent & RegionAgent Durable Objects
-├── skills/             # Pure Markdown operators (global & regional)
-│   ├── global/         # multi-region-rollout, multi-cloud-failover, ...
-│   └── regional/       # canary-rollout, crashloop-triage, node-replacement, ...
-├── node/               # Tiny outbound-WebSocket node daemon (`h8s-node`)
-├── cli/                # `h8s` CLI
-└── test/rewind/        # Deterministic multi-region Rewind VM test scenarios
+├── skills/
+│   ├── global/
+│   │   ├── multi-region-rollout/SKILL.md
+│   │   └── multi-cloud-failover/SKILL.md
+│   └── regional/
+│       ├── canary-rollout/SKILL.md
+│       └── crashloop-triage/SKILL.md
+├── packages/
+│   └── protocol/              # Shared TypeScript protocol & Workers RPC types
+├── apps/
+│   └── web/                   # TanStack Start + React Compiler + GlobalAgentDO & RegionAgentDO
+├── node/                      # Rust workspace (`h8s-node` + `demo-app`)
+└── test/
+    └── rewind/                # Deterministic multi-region Mac HVF simulation harness
 ```
+
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full design.

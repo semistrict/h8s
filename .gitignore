@@ -5,10 +5,12 @@ node_modules/
 # Build & runtime outputs
 dist/
 build/
+.cloudflare/
 .wrangler/
 .mf/
 target/
 bin/
+apps/web/src/routeTree.gen.ts
 
 # Environment & secrets
 .env

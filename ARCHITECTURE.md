@@ -8,25 +8,28 @@
 
 ---
 
-## 1. Two-Tier Durable Object Control Plane
+## 1. Two-Tier Durable Object Control Plane (Workers RPC + Drizzle SQLite)
 
 ```text
-                         User (`h8s` CLI / Chat UI)
+           UI: TanStack Start + Solid (Cloudflare Worker)
+           • Live topology, rollout timeline, skill editor
+           • Calls control plane exclusively via Workers RPC
                                      │
+                               Workers RPC
                                      ▼
                ┌───────────────────────────────────────────┐
                │       GlobalAgent (1 DO / cluster)        │
-               │  • SQLite: global intent, regions, waves  │
-               │  • Global edge routing weights            │
+               │  • SQLite DO (Drizzle + Drizzle Kit)      │
+               │  • Global intent, regions, waves, audit   │
                │  • Global skills (skills/global/*.md)     │
                └───────────┬───────────────────┬───────────┘
-                   DO RPC  │                   │  DO RPC
+               Workers RPC │                   │ Workers RPC
             ┌──────────────▼───────┐   ┌───────▼──────────────┐
             │ RegionAgent DO       │   │ RegionAgent DO       │
             │ "aws:us-east-1"      │   │ "gcp:europe-west1"   │
             │ (locationHint: enam) │   │ (locationHint: weur) │
+            │ • SQLite DO (Drizzle)│   │ • SQLite DO (Drizzle)│
             │ • Node WebSockets    │   │ • Node WebSockets    │
-            │ • Regional SQLite    │   │ • Regional SQLite    │
             │ • Regional Alarms    │   │ • Regional Alarms    │
             │ • Cloud/Rewind API   │   │ • Cloud/Rewind API   │
             │ • Regional skills    │   │ • Regional skills    │
@@ -35,10 +38,15 @@
               [VM Node]    [VM Node]     [VM Node]    [VM Node]
 ```
 
+### Communication & Storage Conventions
+- **Workers RPC everywhere**: All Worker ↔ DO and DO ↔ DO calls (`UI Worker → GlobalAgent`, `EdgeRouter → GlobalAgent/RegionAgent`, `GlobalAgent ↔ RegionAgent`) use typed **Workers RPC** (`DurableObject` / `WorkerEntrypoint` methods via bindings)—no internal HTTP/JSON fetch glue. HTTP is only used at external boundaries (user ingress, CLI, and outbound node WebSocket upgrade).
+- **Drizzle ORM + Drizzle Kit on SQLite DOs**: `GlobalAgent` and `RegionAgent` each own a typed Drizzle schema (`drizzle-orm/durable-sqlite`) with migrations generated via `drizzle-kit` (`driver: "durable-sqlite"`) and applied in the DO constructor inside `ctx.blockConcurrencyWhile(...)`.
+- **UI**: **TanStack Start + Solid** (`@tanstack/solid-start` + `@cloudflare/vite-plugin`), calling control-plane DOs directly through Workers RPC from server functions (with auxiliary-worker dev support so the UI and control-plane Worker run together locally in one dev loop).
+
 ### `GlobalAgent` Durable Object
 - Single source of truth for **global intent** (desired services, rollout strategies, regional placement, global policies).
 - Maintains a monotonically increasing `intent_version` passed on every RPC to `RegionAgent`s to prevent out-of-order updates or stale rollbacks.
-- Coordinates multi-region waves and cross-cloud failover via typed DO-to-DO RPC.
+- Coordinates multi-region waves and cross-cloud failover via typed Workers RPC.
 - Publishes global traffic weights for the stateless `EdgeRouter` Worker.
 
 ### `RegionAgent` Durable Object
@@ -49,7 +57,7 @@
 
 ### `EdgeRouter` Worker
 - Stateless Cloudflare Worker serving incoming user traffic at the edge.
-- Routes to healthy regions and applies canary traffic splits (e.g., `90% v1 / 10% v2`) using weights published by `GlobalAgent` and `RegionAgent`s.
+- Reads active routing weights via Workers RPC / edge cache and applies regional failover + canary traffic splits (e.g., `90% v1 / 10% v2`).
 
 ---
 

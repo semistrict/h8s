@@ -1,0 +1,20 @@
+{
+  "name": "hallucin8s",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Multi-region, multi-cloud orchestration powered by Cloudflare Durable Objects, Rust node daemons, and pure Markdown skills.",
+  "packageManager": "pnpm@10.34.0",
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm --filter @h8s/web dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "db:generate": "pnpm --filter @h8s/web db:generate",
+    "node:build": "cd node && cargo build --release",
+    "node:build:linux": "cd node && cargo build --release --target aarch64-unknown-linux-musl",
+    "sim:canary": "uv run --with grpclib --with protobuf test/rewind/run_canary_sim.py"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}
