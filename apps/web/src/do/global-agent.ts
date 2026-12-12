@@ -1,3 +1,4 @@
+import { rolloutId as requireRolloutId } from "../agent/rollout";
 import { DurableObject } from "cloudflare:workers";
 import type {
   AgentTranscriptEntry,
@@ -14,9 +15,15 @@ import type {
   SkillScope,
 } from "@h8s/protocol";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { AgentLog, messageInstructions } from "../agent/events";
+import { delegateTool } from "../agent/delegate";
+import { regionalAgent } from "../agent/regional";
 import { threadStream } from "../agent/thread-stream";
-import { defineTool, type ConversationId } from "@earendil-works/pi-durable";
-import { desc, eq } from "drizzle-orm";
+import { applicationTools, appInstructions } from "../apps/tools";
+import { deploymentPlan, nextCheck, type Application } from "../apps/model";
+import { inspectSite } from "../apps/site";
+import { defineTool, type ConversationId, type ToolRegistration } from "@earendil-works/pi-durable";
+import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
 import { drizzle, type DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import migrations from "../../drizzle/global/migrations.js";
@@ -38,11 +45,15 @@ function jsonResult(value: unknown) {
 export class GlobalAgentDO extends DurableObject<Env> {
   private readonly skills = new SkillRepository();
   private db: DrizzleSqliteDODatabase<typeof schema>;
+  private readonly events: AgentLog;
+  private regional = new Map<string, Promise<AgentRuntime>>();
+  private appTools: ToolRegistration[] = [];
   private runtimePromise: Promise<AgentRuntime> | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.db = drizzle(ctx.storage, { schema });
+    this.events = new AgentLog(this.db, () => ctx.waitUntil(this.scheduleWake(Date.now() + 100)));
     ctx.blockConcurrencyWhile(async () => {
       await migrate(this.db, migrations);
       this.seedDefaults();
@@ -109,13 +120,47 @@ export class GlobalAgentDO extends DurableObject<Env> {
     return this.runtimePromise;
   }
 
+  private regionRuntime(regionId: string) {
+    const cached = this.regional.get(regionId);
+    if (cached) return cached;
+    const create = async () => {
+      await this.getRuntime();
+      const region = this.db.select().from(schema.regions).where(eq(schema.regions.regionId, regionId)).get();
+      if (!region) throw new Error("Unknown region");
+      const controller = () => this.getRegionStub(regionId, region.locationHint);
+      const skills = this.appTools.filter((tool) => tool.name === "list_skills" || tool.name === "load_skill");
+      // Region tool names and model histories have their own namespaces in central SQLite.
+      const prefix = "pi_r_" + Array.from(new TextEncoder().encode(regionId), (b) => b.toString(16).padStart(2, "0")).join("") + "_";
+      return openPiAgentRuntime({
+        ...regionalAgent(regionId, controller, this, this.env, [...skills, ...this.events.tools(regionId)]),
+        prefix, storage: this.ctx.storage, scope: "regional", env: this.env,
+        onWake: ({ at }) => {
+          if (at === undefined) return;
+          const wake = schema.regionWakes;
+          this.db.insert(wake).values({ regionId, at })
+            .onConflictDoUpdate({ target: wake.regionId, set: { at: sql`min(${wake.at}, ${at})` } }).run();
+          this.ctx.waitUntil(this.scheduleWake(at));
+        },
+      });
+    };
+    const runtime = create().catch((error) => { this.regional.delete(regionId); throw error; });
+    this.regional.set(regionId, runtime);
+    return runtime;
+  }
+
+  async submitRegionMessage(regionId: string, message: string): Promise<{ reply: string; usedLlm: boolean }> {
+    const runtime = await this.regionRuntime(regionId);
+    return { reply: await runtime.submitAndWait(message), usedLlm: runtime.isRealLlm };
+  }
+
   private async createRuntime(): Promise<AgentRuntime> {
     const systemPrompt = [
+      messageInstructions,
       "You are the global control-plane agent for hallucin8s (h8s), coordinating multi-region, multi-cloud infrastructure.",
       "For questions about apps, services, or deployments, call list_apps and answer using the current data. Distinguish observed workloads from routes and historical rollouts. This inventory covers only h8s.",
       "For read-only questions, use only read tools. Never invent resources or infer workloads from skill examples. Answer concisely.",
       "Before making changes, load the appropriate Markdown skill via list_skills / load_skill. Only make changes when explicitly requested.",
-      "Coordinate regions purely by messaging their `RegionAgentDO` via `tell_region` (Workers RPC).",
+      "Coordinate regions by messaging their central regional agents via `tell_region`.",
       "During a rollout persist progress via `save_rollout` and explain your actions via `record_audit`.",
     ].join("\n");
 
@@ -152,7 +197,11 @@ export class GlobalAgentDO extends DurableObject<Env> {
         description: "List h8s apps by service, including workloads on nodes, traffic routes and rollout records.",
         replay: "safe",
         parameters: { type: "object", properties: {} },
-        execute: async () => {
+        execute: async (_, api) => {
+          const thread = this.db.select().from(schema.threads).where(eq(schema.threads.conversation, api.conversationId)).get();
+          const applications = thread ? this.listThreads(thread.owner)
+            .filter((app) => app.name !== "New app")
+            .map(({ name, site }) => ({ name, website: site?.origin })) : [];
           const regions = this.db.select().from(schema.regions).all();
           const observations = await Promise.all(regions.map(async ({ regionId, locationHint }) => {
             try {
@@ -175,7 +224,7 @@ export class GlobalAgentDO extends DurableObject<Env> {
           for (const row of rollouts) if (!latest.has(row.service)) latest.set(row.service, row);
           const routes = (await this.getGlobalRoutes()).map(({ service, version, regionId, weight }) =>
             ({ service, version, regionId, weight }));
-          return jsonResult({ regions: observations, routes, latestRollouts: [...latest.values()] });
+          return jsonResult({ applications, regions: observations, routes, latestRollouts: [...latest.values()] });
         },
       }),
       defineTool({
@@ -235,10 +284,10 @@ export class GlobalAgentDO extends DurableObject<Env> {
         name: "save_rollout",
         description: "Create or update a global rollout ledger entry in SQLite.",
         replay: "safe",
-        parameters: { type: "object", properties: {}, additionalProperties: true },
+        parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: true },
         execute: async (args) => {
           const a = args as Record<string, unknown>;
-          const id = String(a.id);
+          const id = requireRolloutId(a.id);
           const now = Date.now();
           const existing = this.db
             .select()
@@ -292,7 +341,7 @@ export class GlobalAgentDO extends DurableObject<Env> {
       }),
       defineTool({
         name: "tell_region",
-        description: "Send a task/directive message directly to a RegionAgentDO's Pi Durable agent via Workers RPC.",
+        description: "Send a task or directive to the regional agent.",
         replay: "unsafe",
         parameters: {
           type: "object",
@@ -304,9 +353,7 @@ export class GlobalAgentDO extends DurableObject<Env> {
         },
         execute: async (args) => {
           const { regionId, message } = args as { regionId: string; message: string };
-          const reg = this.db.select().from(schema.regions).where(eq(schema.regions.regionId, regionId)).get();
-          const stub = this.getRegionStub(regionId, reg?.locationHint);
-          const reply = await stub.submitAgentMessage(message);
+          const reply = await this.submitRegionMessage(regionId, message);
           return jsonResult({ ok: true, regionId, ...reply });
         },
       }),
@@ -392,18 +439,78 @@ export class GlobalAgentDO extends DurableObject<Env> {
       }),
     ];
 
+    const messaging = this.events.tools();
+    const setup = applicationTools(this.db, this.events, (at) => this.scheduleWake(at),
+      (request, actor) => this.deployService(request, actor));
+    const readOnly = new Set(["list_apps", "list_regions", "list_skills", "load_skill", "get_region_snapshot"]);
+    const shared = [...messaging, ...tools.filter((tool) => readOnly.has(tool.name))];
+    const delegate = delegateTool(this.db, () => this.getRuntime(),
+      [...shared, ...setup.filter((tool) => tool.name === "get_app")]);
+    this.appTools = [...setup, ...shared, delegate];
     return openPiAgentRuntime({
+      applicationTools: [...setup, delegate],
+      onWake: ({ at }) => {
+        if (at !== undefined) this.ctx.waitUntil(this.scheduleWake(at));
+      },
       storage: this.ctx.storage,
       env: this.env,
       scope: "global",
       systemPrompt,
-      tools,
+      tools: [...tools, ...messaging],
     });
+  }
+
+  // The harness and all opted-in sites share the object's single alarm.
+  private async scheduleWake(at: number) {
+    const scheduled = await this.ctx.storage.getAlarm();
+    if (scheduled === null || scheduled > at) await this.ctx.storage.setAlarm(at);
+  }
+
+  private monitoredApps() {
+    const { id, app } = schema.threads;
+    return this.db.select({ id, app }).from(schema.threads)
+      .where(sql`json_extract(${app}, '$.monitoring') = 1`).all()
+      .flatMap((row) => {
+        const at = row.app && nextCheck(row.app);
+        return at && row.app?.site ? [{ id: row.id, site: row.app.site, at }] : [];
+      }).sort((a, b) => a.at - b.at);
   }
 
   async alarm(): Promise<void> {
     const runtime = await this.getRuntime();
     runtime.harness.resume();
+    for (const wake of this.db.select().from(schema.regionWakes).all()) {
+      if (wake.at > Date.now()) {
+        await this.scheduleWake(wake.at);
+        continue;
+      }
+      const agent = await this.regionRuntime(wake.regionId);
+      this.db.delete(schema.regionWakes).where(eq(schema.regionWakes.regionId, wake.regionId)).run();
+      agent.harness.resume();
+    }
+    await this.events.deliver(async (id) => {
+      if (id === "global") return runtime.harness.root(BACKGROUND_CONTEXT);
+      if (id.startsWith("region:")) return (await this.regionRuntime(id.slice(7))).harness.root(BACKGROUND_CONTEXT);
+      const row = this.db.select().from(schema.threads).where(eq(schema.threads.id, id)).get();
+      return row ? runtime.harness.conversation(row.conversation as ConversationId, BACKGROUND_CONTEXT) : null;
+    });
+    const due = this.monitoredApps().filter(({ at }) => at <= Date.now()).slice(0, 4);
+    await Promise.all(due.map(async ({ id, site }) => {
+      const checked = await inspectSite(site.origin);
+      const { threads } = schema;
+      const row = this.db.select().from(threads).where(eq(threads.id, id)).get();
+      // A user can reconnect or archive the app while the network request is in flight.
+      const app = row?.app;
+      if (!row || !app?.monitoring || app.archived || app.site?.origin !== site.origin ||
+          app.site.checkedAt !== site.checkedAt) return;
+      if (checked.status !== site.status) {
+        this.events.publish("site.status", `${site.origin} now returns ${checked.status ?? "no response"}`, id, row.owner);
+      }
+      if (!checked.status || checked.status >= 400) checked.icon = site.icon;
+      this.db.update(threads).set({ app: { ...app, site: checked } }).where(eq(threads.id, id)).run();
+    }));
+    const next = this.monitoredApps()[0];
+    if (next) await this.scheduleWake(Math.max(Date.now() + 1000, next.at));
   }
 
   async registerRegion(reg: RegionRegistration): Promise<RegionSummary> {
@@ -434,17 +541,32 @@ export class GlobalAgentDO extends DurableObject<Env> {
 
     const regionStub = this.getRegionStub(reg.regionId, reg.locationHint);
     await regionStub.initializeRegion(reg);
+    this.events.publish("region.status", "Registered " + reg.regionId);
     this.recordAudit("global", reg.regionId, "system", null, "region.registered", `Registered ${reg.regionId} (${reg.provider})`);
 
     const row = this.db.select().from(schema.regions).where(eq(schema.regions.regionId, reg.regionId)).get()!;
     return this.mapRegion(row);
   }
 
-  /** Freeform chat / operator command directly into the GlobalAgent Pi Durable Harness. */
-  listThreads(owner: string) {
-    const { id, title, updatedAt } = schema.threads;
-    return this.db.select({ id, title, updatedAt }).from(schema.threads)
-      .where(eq(schema.threads.owner, owner)).orderBy(desc(updatedAt)).all();
+  listThreads(owner: string): Application[] {
+    const { id, title, updatedAt, app } = schema.threads;
+    const regions = this.db.select().from(schema.regions).all();
+    const { agent, cursor } = schema.agentInboxes;
+    return this.db.select({ id, title, updatedAt, app, cursor }).from(schema.threads)
+      .leftJoin(schema.agentInboxes, eq(agent, id))
+      .where(and(eq(schema.threads.owner, owner), isNotNull(app))).orderBy(desc(updatedAt)).all()
+      .filter((row) => !row.app?.archived)
+      .map((row) => ({
+        id: row.id, name: row.title, cursor: row.cursor ?? 0, site: row.app?.site, updatedAt: row.updatedAt,
+        monitoring: row.app?.monitoring, blocker: deploymentPlan(row.app ?? {}, regions).blockers[0],
+      }));
+  }
+
+  archiveApp(owner: string, id: string) {
+    const row = this.db.select().from(schema.threads).where(eq(schema.threads.id, id)).get();
+    if (!row?.app || row.owner !== owner) return false;
+    this.db.update(schema.threads).set({ app: { ...row.app, archived: true, monitoring: false } }).where(eq(schema.threads.id, id)).run();
+    return true;
   }
 
   private async ownedConversation(owner: string, id: string) {
@@ -468,24 +590,39 @@ export class GlobalAgentDO extends DurableObject<Env> {
     return true;
   }
 
-  async promptThread(owner: string, id: string | undefined, prompt: string) {
+  async promptThread(owner: string, id: string | undefined, prompt: string, canDeploy: boolean) {
     const { harness, modelRef } = await this.getRuntime();
+    const agent = {
+      model: modelRef, instructions: appInstructions, maxTurns: 12,
+      tools: this.appTools.filter((tool) => canDeploy || tool.name !== "deploy_app"),
+    };
     const conversation = id ? await this.ownedConversation(owner, id) :
-      await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: modelRef } }, BACKGROUND_CONTEXT);
+      await harness.createConversation({ ownership: { kind: "ownerless" }, agent }, BACKGROUND_CONTEXT);
     if (!conversation) return null;
-    if (id) await conversation.configure({ model: modelRef }, BACKGROUND_CONTEXT);
-    const submission = await conversation.submit({ type: "input", content: prompt, whenBusy: "reject" }, BACKGROUND_CONTEXT);
-    // Keep the initiating request alive while the browser attaches its separate stream.
-    this.ctx.waitUntil(submission.wait(BACKGROUND_CONTEXT));
-    const updatedAt = Date.now();
+    const appId = id ?? crypto.randomUUID();
     if (id) {
-      this.db.update(schema.threads).set({ updatedAt }).where(eq(schema.threads.id, id)).run();
+      // Returning to an archived app via its link and messaging it restores the sidebar entry.
+      const row = this.db.select().from(schema.threads).where(eq(schema.threads.id, id)).get();
+      if (row?.parentId) return null;
+      await conversation.configure(agent, BACKGROUND_CONTEXT);
+      if (row?.app?.archived) {
+        this.db.update(schema.threads).set({ app: { ...row.app, archived: false } }).where(eq(schema.threads.id, id)).run();
+      }
     } else {
-      id = crypto.randomUUID();
-      const title = prompt.replace(/\s+/g, " ").slice(0, 72);
-      this.db.insert(schema.threads).values({ id, owner, conversation: conversation.id, title, updatedAt }).run();
+      // Tools resolve the app by conversation, including during the very first turn.
+      this.db.insert(schema.threads).values({
+        id: appId, owner, conversation: conversation.id, title: "New app", app: {}, updatedAt: Date.now(),
+      }).run();
     }
-    return { id };
+    try {
+      const submission = await conversation.submit({ type: "input", content: prompt, whenBusy: "reject" }, BACKGROUND_CONTEXT);
+      this.ctx.waitUntil(submission.wait(BACKGROUND_CONTEXT));
+    } catch (error) {
+      if (!id) this.db.delete(schema.threads).where(eq(schema.threads.id, appId)).run();
+      throw error;
+    }
+    if (id) this.db.update(schema.threads).set({ updatedAt: Date.now() }).where(eq(schema.threads.id, id)).run();
+    return { id: appId };
   }
 
   /** Submits a deploy request straight to the GlobalAgent Pi Durable Harness (zero hardcoded wave logic). */
@@ -517,6 +654,7 @@ export class GlobalAgentDO extends DurableObject<Env> {
   /** Receives a regional rollout report via Workers RPC and hands it directly to the GlobalAgent Pi Durable Harness. */
   async reportRegionRollout(report: RegionalRolloutReport): Promise<{ ok: true; globalStatus: string }> {
     const runtime = await this.getRuntime();
+    this.events.publish("rollout.status", `${report.service} ${report.candidateVersion} in ${report.regionId} — ${report.status}`);
     await runtime.submitFollowUpOrWait(
       JSON.stringify({
         event: "region_rollout_reported",
@@ -575,6 +713,9 @@ export class GlobalAgentDO extends DurableObject<Env> {
       .where(eq(schema.regions.regionId, input.regionId))
       .run();
 
+    if (existing.status !== input.status || existing.connectedNodes !== input.connectedNodes) {
+      this.events.publish("region.status", `${input.regionId} is ${input.status} with ${input.connectedNodes} workers`);
+    }
     if (wasHealthy && input.connectedNodes === 0) {
       const runtime = await this.getRuntime();
       await runtime.submitAndWait(

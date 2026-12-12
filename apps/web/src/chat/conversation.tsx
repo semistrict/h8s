@@ -3,7 +3,7 @@ import { AssistantRuntimeProvider, ComposerPrimitive as Composer, MessagePrimiti
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import { Button } from "@base-ui/react/button";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, ArrowUp, BookOpen, Check, Cloud, Copy, GitBranch, Layers3, Square } from "lucide-react";
+import { ArrowDown, ArrowUp, Check, Copy, Layers3, Square } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { ChatFrame, ChatMessage } from "../agent/thread-stream";
 import { post, readThread } from "./api";
@@ -27,15 +27,9 @@ function Reply() {
   </Message.Root>;
 }
 
-const prompts = [
-  { icon: Cloud, label: "Check regions", prompt: "What's the status of my regions?" },
-  { icon: BookOpen, label: "List skills", prompt: "List available operator skills" },
-  { icon: GitBranch, label: "Explain canaries", prompt: "Walk me through a canary rollout" },
-];
-
 const convertMessage = (message: ChatMessage) => message;
 
-export function Conversation({ id, onCreated }: { id?: string; onCreated: (id: string) => void }) {
+export function Conversation({ id, cursor, appName, onCreated }: { id?: string; cursor?: number; appName?: string; onCreated: (id: string) => void }) {
   const client = useQueryClient();
   const [frame, setFrame] = useState<ChatFrame>(() =>
     client.getQueryData<ChatFrame>(["conversation", id]) ?? { messages: [], running: false });
@@ -44,6 +38,13 @@ export function Conversation({ id, onCreated }: { id?: string; onCreated: (id: s
   const [sending, setSending] = useState(false);
   const [retry, setRetry] = useState("");
   const mounted = useRef(false);
+  const delivered = useRef(cursor);
+
+  useEffect(() => {
+    if (cursor === undefined || frame.running || loading) return;
+    if (delivered.current !== undefined && delivered.current !== cursor) setRevision((n) => n + 1);
+    delivered.current = cursor;
+  }, [cursor, frame.running, loading]);
 
   useEffect(() => {
     mounted.current = true;
@@ -56,7 +57,10 @@ export function Conversation({ id, onCreated }: { id?: string; onCreated: (id: s
       if (controller.signal.aborted) return;
       setLoading(false);
       setFrame(update);
-      if (!update.running) client.setQueryData(["conversation", id], update);
+      if (!update.running) {
+        client.setQueryData(["conversation", id], update);
+        void client.invalidateQueries({ queryKey: ["apps"] });
+      }
     }).catch((error) => {
       if (controller.signal.aborted) return;
       setLoading(false);
@@ -72,7 +76,7 @@ export function Conversation({ id, onCreated }: { id?: string; onCreated: (id: s
     setFrame({ running: true, messages: [...frame.messages, { id: "pending", role: "user", content: prompt }] });
     try {
       const result = await post({ type: "send", prompt, id });
-      void client.invalidateQueries({ queryKey: ["threads"] });
+      void client.invalidateQueries({ queryKey: ["apps"] });
       if (!mounted.current) return;
       if (!id) {
         client.setQueryData(["conversation", result.id], {
@@ -110,30 +114,26 @@ export function Conversation({ id, onCreated }: { id?: string; onCreated: (id: s
         <div className="mx-auto max-w-3xl space-y-7 py-7 leading-7 [overflow-wrap:anywhere]">
           {loading && !frame.messages.length && <p className="animate-pulse text-sm text-neutral-400">Loading conversation…</p>}
           <Thread.Messages components={{ UserMessage, AssistantMessage: Reply }} />
-          {frame.running && frame.messages.at(-1)?.role !== "assistant" &&
+          {frame.running && frame.activity ? <span className="animate-pulse text-sm text-neutral-400" role="status">{frame.activity}…</span> :
+            frame.running && frame.messages.at(-1)?.role !== "assistant" &&
             <span className="inline-block size-3 animate-pulse rounded-full bg-orange-300" role="status" aria-label="Thinking" />}
         </div>
       </Thread.Viewport>}
       <div className={`relative mx-auto w-full max-w-3xl px-4 pb-5 sm:px-5 ${empty ? "my-auto sm:-translate-y-10" : ""}`}>
         {empty ? <div className="mb-7 text-center">
           <Layers3 className="mx-auto mb-5 size-10 text-orange-400" />
-          <h1 className="text-3xl font-medium tracking-tight sm:text-4xl">What should we check?</h1>
+          <h1 className="text-3xl font-medium tracking-tight sm:text-4xl">What are we setting up?</h1>
+          <p className="mt-3 text-sm text-neutral-400 sm:text-base">Start with an app name, a website, or a Git repository.</p>
         </div> : <Thread.ScrollToBottom aria-label="Jump to latest" className="icon absolute -top-11 left-1/2 -translate-x-1/2 rounded-full border border-white/10 bg-neutral-800 disabled:hidden"><ArrowDown /></Thread.ScrollToBottom>}
         {frame.error && <div role="alert" className="mb-3 flex items-center gap-2 text-sm text-orange-200">{frame.error}
           <Button className="underline" onClick={() => retry ? send(retry) : setRevision((n) => n + 1)}>{retry ? "Retry" : "Reload"}</Button>
         </div>}
         <Composer.Root className="flex items-end gap-2 rounded-[28px] border border-white/10 bg-[#2b2c2e] p-2 shadow-xl shadow-black/10 transition-colors focus-within:border-white/25">
-          <Composer.Input aria-label="Message h8s" maxLength={16000} rows={1} maxRows={9} placeholder="Ask h8s about your infrastructure…"
+          <Composer.Input aria-label="Message h8s" maxLength={16000} rows={1} maxRows={9} autoFocus placeholder={id ? `Message ${appName ?? "h8s"}…` : "Describe your app…"}
             className="min-w-0 flex-1 resize-none px-3 py-2.5 leading-6 outline-none placeholder:text-neutral-400" />
           {frame.running ? <Composer.Cancel disabled={sending} aria-label="Stop response" className="send"><Square className="size-4 fill-current" /></Composer.Cancel> :
             <Composer.Send aria-label="Send message" className="send"><ArrowUp className="size-5" strokeWidth={2.5} /></Composer.Send>}
         </Composer.Root>
-        {empty && <div className="mt-5 flex flex-wrap justify-center gap-2">
-          {prompts.map(({ icon: Icon, label, prompt }) => <Button key={label} onClick={() => send(prompt)}
-            className="flex items-center gap-2 rounded-full border border-white/10 px-3.5 py-2 text-sm text-neutral-300 transition hover:bg-white/5">
-            <Icon className="size-4 text-orange-300" />{label}
-          </Button>)}
-        </div>}
       </div>
     </Thread.Root>
   </AssistantRuntimeProvider>;

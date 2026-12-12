@@ -109,15 +109,17 @@ function resolveModels(env: Env, scope: "global" | "regional") {
  */
 export async function openPiAgentRuntime(params: {
   storage: DurableObjectStorage;
+  prefix?: string;
   env: Env;
   scope: "global" | "regional";
   systemPrompt: string;
   tools: readonly ToolRegistration[];
+  applicationTools?: readonly ToolRegistration[];
   onWake?: (wake: Wake) => void;
 }): Promise<AgentRuntime> {
   const piStorage = await openDurableObjectSqliteStorage(
     params.storage as unknown as DurableObjectSqliteStorage,
-    { prefix: "pi_" },
+    { prefix: params.prefix ?? "pi_" },
   );
 
   const { models, modelRef, isRealLlm } = resolveModels(params.env, params.scope);
@@ -126,9 +128,9 @@ export async function openPiAgentRuntime(params: {
     defineExtension({
       name: `h8s-${params.scope}`,
       sections: [
-        section("h8s-system", () => params.systemPrompt, { tag: false }),
+        section("h8s-system", ({ agent }) => agent.instructions ? undefined : params.systemPrompt, { tag: false }),
       ],
-      tools: params.tools,
+      tools: [...params.tools, ...(params.applicationTools ?? [])],
     }),
   );
 
@@ -152,9 +154,9 @@ export async function openPiAgentRuntime(params: {
   );
 
   const conv = await harness.root(BACKGROUND_CONTEXT, {
-    agent: { model: modelRef },
+    agent: { model: modelRef, maxTurns: 24, tools: params.tools },
   });
-  await conv.configure({ model: modelRef }, BACKGROUND_CONTEXT);
+  await conv.configure({ model: modelRef, maxTurns: 24, tools: params.tools }, BACKGROUND_CONTEXT);
 
   let inFlightTurn = false;
 

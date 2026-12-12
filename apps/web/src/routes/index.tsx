@@ -1,11 +1,12 @@
 import { Button } from "@base-ui/react/button";
 import { Dialog } from "@base-ui/react/dialog";
 import { Input } from "@base-ui/react/input";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
-import { Layers3, LogOut, Menu, PanelLeft, Search, SquarePen, X } from "lucide-react";
+import { Archive, Layers3, LogOut, Menu, PanelLeft, Plus, Search, X } from "lucide-react";
 import { useEffect, useState } from "react";
-import { listThreads } from "@/chat/api";
+import { AppIcon } from "@/apps/icon";
+import { listApps, post } from "@/chat/api";
 import { Conversation } from "@/chat/conversation";
 import { getSessionFn } from "@/server/cluster";
 
@@ -18,7 +19,10 @@ function Chat() {
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState("");
   const { data: session } = useQuery({ queryKey: ["session"], queryFn: () => getSessionFn() });
-  const threads = useQuery({ queryKey: ["threads"], queryFn: listThreads, enabled: typeof window !== "undefined" });
+  const apps = useQuery({
+    queryKey: ["apps"], queryFn: listApps, enabled: typeof window !== "undefined",
+    refetchInterval: (query) => query.state.data?.length ? 15_000 : false,
+  });
   useEffect(() => {
     const sync = () => setId(location.hash.slice(1) || undefined);
     sync();
@@ -36,7 +40,15 @@ function Chat() {
     }
   }
 
-  const matches = threads.data?.filter((thread) => thread.title.toLowerCase().includes(filter.trim().toLowerCase()));
+  const archive = useMutation({
+    mutationFn: (appId: string) => post({ type: "archive", id: appId }),
+    onSuccess: ({ id: archived }) => {
+      if (id === archived) select();
+      void apps.refetch();
+    },
+  });
+  const current = apps.data?.find((app) => app.id === id);
+  const matches = apps.data?.filter((app) => app.name.toLowerCase().includes(filter.trim().toLowerCase()));
   const sidebar = (
     <div className="flex h-full w-68 flex-col bg-[#151617] p-3">
       <div className="mb-5 flex h-10 items-center gap-2 px-2">
@@ -46,21 +58,25 @@ function Chat() {
           {open ? <X /> : <PanelLeft />}
         </Button>
       </div>
-      <Button className="row bg-white/[.07] font-medium" onClick={() => select()}><SquarePen />New chat</Button>
+      <Button className="row bg-white/[.07] font-medium" onClick={() => select()}><Plus />Add app</Button>
       <label className="row mt-1">
         <Search />
-        <Input aria-label="Search chats" placeholder="Search chats" className="min-w-0 flex-1 outline-none placeholder:text-neutral-400" value={filter} onValueChange={setFilter} />
+        <Input aria-label="Search apps" placeholder="Search apps" className="min-w-0 flex-1 outline-none placeholder:text-neutral-400" value={filter} onValueChange={setFilter} />
       </label>
-      <h2 className="mt-7 mb-2 px-3 text-xs font-medium text-neutral-500">{filter ? "Results" : "Recent chats"}</h2>
-      <nav aria-label="Chat history" className="min-h-0 flex-1 overflow-auto">
-        {matches?.map((thread) => (
-          <Button key={thread.id} aria-current={id === thread.id ? "page" : undefined}
-            className="row w-full text-left aria-current:bg-white/10" onClick={() => select(thread.id)}>
-            <span className="truncate">{thread.title}</span>
+      <h2 className="mt-7 mb-2 px-3 text-xs font-medium text-neutral-500">{filter ? "Results" : "Applications"}</h2>
+      <nav aria-label="Applications" className="min-h-0 flex-1 overflow-auto">
+        {matches?.map((app) => (
+          <Button key={app.id} aria-current={id === app.id ? "page" : undefined}
+            className="row w-full text-left aria-current:bg-white/10" onClick={() => select(app.id)}>
+            <AppIcon app={app} /><span className="truncate">{app.name}</span>
+            {app.monitoring && app.site && <span
+              className={`ml-auto size-2 shrink-0 rounded-full ${app.site.status && app.site.status < 400 ? "bg-emerald-400" : "bg-orange-400"}`}
+              title={`${app.site.status ? "HTTP " + app.site.status : "Unreachable"} · Checked ${new Date(app.site.checkedAt).toLocaleTimeString()}`}
+              role="img" aria-label={app.site.status ? "HTTP " + app.site.status : "Unreachable"} />}
           </Button>
         ))}
         {!matches?.length && <p className="px-3 py-2 text-sm text-neutral-500">
-          {threads.error ? threads.error.message : threads.isPending ? "Loading…" : filter ? "No matching chats" : "No conversations yet"}
+          {apps.error ? apps.error.message : apps.isPending ? "Loading…" : filter ? "No matching apps" : "No apps yet"}
         </p>}
       </nav>
       {session?.user && <div className="mt-2 flex items-center gap-3 border-t border-white/8 px-2 pt-4 pb-1 text-sm">
@@ -80,19 +96,30 @@ function Chat() {
         <Dialog.Portal>
           <Dialog.Backdrop className="fixed inset-0 z-20 bg-black/60" />
           <Dialog.Popup className="fixed inset-y-0 left-0 z-30 transition-transform data-starting-style:-translate-x-full data-ending-style:-translate-x-full">
-            <Dialog.Title className="sr-only">Chats</Dialog.Title>{sidebar}
+            <Dialog.Title className="sr-only">Applications</Dialog.Title>{sidebar}
           </Dialog.Popup>
         </Dialog.Portal>
       </Dialog.Root>
       <main className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-16 shrink-0 items-center gap-2 px-4 sm:px-6">
-          <Button className="icon md:hidden" aria-label="Open chats" onClick={() => setOpen(true)}><Menu /></Button>
+          <Button className="icon md:hidden" aria-label="Open apps" onClick={() => setOpen(true)}><Menu /></Button>
           {collapsed && <Button className="icon hidden md:grid" aria-label="Open sidebar" onClick={() => setCollapsed(false)}><PanelLeft /></Button>}
-          <span className="font-medium tracking-tight">h8s <span className="font-normal text-neutral-400">Operator</span></span>
+          {current ? <>
+            <AppIcon key={current.id} app={current} />
+            <span className="truncate font-medium tracking-tight">{current.name}</span>
+            {current.blocker && <span className="truncate text-xs text-neutral-400" title={current.blocker}>
+              {current.blocker.split(". ")[0]}
+            </span>}
+          </> : <span className="font-medium tracking-tight">{id ? "h8s" : "New app"}</span>}
           {session?.simulated && <span className="ml-1 rounded-md bg-orange-300/10 px-2 py-1 text-xs text-orange-200">Simulator</span>}
-          <Button className="icon ml-auto" aria-label="Start a new chat" onClick={() => select()}><SquarePen /></Button>
+          <div className="ml-auto flex items-center">
+            {archive.isError && <span role="alert" className="text-sm text-orange-200">{archive.error.message}</span>}
+            {current && <Button className="icon" aria-label="Archive app" title="Archive app without stopping workloads"
+              disabled={archive.isPending} onClick={() => archive.mutate(current.id)}><Archive /></Button>}
+            <Button className={collapsed ? "icon" : "icon md:hidden"} aria-label="Add app" onClick={() => select()}><Plus /></Button>
+          </div>
         </header>
-        <Conversation key={id ?? draft} id={id} onCreated={select} />
+        <Conversation key={id ?? draft} id={id} cursor={current?.cursor} appName={current?.name} onCreated={select} />
       </main>
     </div>
   );

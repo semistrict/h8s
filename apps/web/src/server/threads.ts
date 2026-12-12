@@ -4,6 +4,7 @@ import { getAuthUser } from "../lib/bouncer";
 
 const action = z.discriminatedUnion("type", [
   z.object({ type: z.literal("send"), id: z.uuid().optional(), prompt: z.string().trim().min(1).max(16000) }),
+  z.object({ type: z.literal("archive"), id: z.uuid() }),
   z.object({ type: z.literal("stop"), id: z.uuid() }),
 ]);
 
@@ -25,9 +26,12 @@ export async function handleThreads(request: Request, env: Env) {
   const parsed = action.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return new Response(null, { status: 400 });
   const input = parsed.data;
+  if (input.type === "archive") {
+    return await stub.archiveApp(user.sub, input.id) ? Response.json({ id: input.id }) : missing();
+  }
   if (input.type === "stop") {
     return await stub.stopThread(user.sub, input.id) ? Response.json({ id: input.id }) : missing();
   }
-  const result = await stub.promptThread(user.sub, input.id, input.prompt);
+  const result = await stub.promptThread(user.sub, input.id, input.prompt, ["admin", "operator"].includes(user.role));
   return result ? Response.json(result) : missing();
 }

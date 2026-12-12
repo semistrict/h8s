@@ -8,8 +8,8 @@
 
 ## Core Ideas
 
-1. **Zero hardcoded controllers.** Neither `GlobalAgentDO` nor `RegionAgentDO` contains hardcoded canary stage machines, log-regex heuristics, or failover rules. Both run multi-turn [**Pi Durable**](https://github.com/earendil-works/pi-durable) harnesses (`Harness.open`) over minimal kernel tools (`send_node_command`, `set_routes`, `schedule_wakeup`, `tell_region`, `report_to_global`, etc.).
-2. **Zero cloud abstraction layer.** Instead of maintaining a leaky lowest-common-denominator `CloudDriver`, `RegionAgentDO` exposes raw, DO-signed cloud APIs (`aws_ec2_call` via WebCrypto SigV4, `gcp_compute_call` via WebCrypto RS256 Service Account JWT, `rewind_cluster_call`). Credentials stay sealed inside the DO; the model already knows EC2 and GCE APIs from pre-training, guided by thin convention skills under `skills/cloud/`.
+1. **Central agents, regional execution.** The global Durable Object runs Pi Durable for the cluster, each region, each app, and its specialists. Regional objects hold connections, queues, routing state, and timers. They report events to the central agents and carry out commands over Workers RPC.
+2. **Cloud APIs.** The regional agents use signed AWS, Google Cloud, and Rewind tools from the global object. Provider credentials stay in the Worker environment.
 3. **Layered Markdown skills *are* your operators.**
    - `skills/global/` — multi-region wave rollouts, cross-cloud regional failover
    - `skills/regional/` — progressive canary rollouts with soak alarms & live log inspection, crashloop triage
@@ -23,7 +23,7 @@
 
 ```text
           UI: TanStack Start + React 19 + React Compiler (Cloudflare Worker)
-          • Bouncer ML-DSA-65 OIDC auth • Threaded operator chat • Git-backed skills
+          • Bouncer ML-DSA-65 OIDC auth • Per-app operator chat • Git-backed skills
           • Calls Durable Objects exclusively via typed Workers RPC
                                          │
                                     Workers RPC
@@ -31,14 +31,14 @@
               ┌──────────────────────────────────────────────────────┐
               │           GlobalAgentDO (SQLite + Drizzle)           │
               │  • Pi Durable multi-turn Harness (`pi_*` tables)     │
-              │  • Global intent, regions, rollout ledger, skills    │
-              │  • Skills: global/multi-region-rollout, failover     │
+              │  • App, specialist, global and regional agents      │
+              │  • Event log, inboxes, rollout ledger, skills       │
               └──────────┬────────────────────────────────┬──────────┘
              Workers RPC │                                │ Workers RPC
        ┌─────────────────▼──────────────┐  ┌──────────────▼─────────────────┐
        │ RegionAgentDO ("aws:us-east-1")│  │ RegionAgentDO ("gcp:eu-west1") │
        │ • SQLite + Drizzle + Alarms    │  │ • SQLite + Drizzle + Alarms    │
-       │ • Pi Durable Harness           │  │ • Pi Durable Harness           │
+       │ • Regional executor            │  │ • Regional executor            │
        │ • Raw aws_ec2_call (SigV4)     │  │ • Raw gcp_compute_call (JWT)   │
        │ • Hibernatable Node WebSockets │  │ • Hibernatable Node WebSockets │
        └───────▲────────────────▲───────┘  └───────▲────────────────▲───────┘
@@ -106,11 +106,23 @@ This boots 5 real Linux VMs (`proxy`, `us-east-1`, `us-east-2`, `eu-west-1`, `tr
 
 ## Operator chat
 
-Open the site and sign in with Bouncer. Each chat belongs to the signed-in operator and has its own Pi Durable conversation. The cluster is shared. Use **New chat** to start a separate conversation or search the sidebar by title. Replies stream from the conversation watch, and reopening a thread reconnects to an active response.
+Sign in with Bouncer and choose **Add app**. Send a name, a website, a repository URL, or a description. The first message creates a private, persistent conversation for that app. You can switch apps or reopen the same link while a reply is streaming. Older chat links still work.
 
-Hosted chat uses GLM-4.7-Flash via the Workers AI binding. Ask “What apps do we have?” to inspect workloads, routes, and rollout history for the h8s cluster. This does not enumerate unrelated resources in the Cloudflare account. Existing chats use the configured model on the next turn.
+Try “Set up Catalog at https://catalog.example.org with executable server on port 8080, version v1. Check what’s missing before deployment.” The agent saves settings incrementally and discovers the favicon from the site. Paste a public GitHub URL to inspect the current revision, package scripts, deployable directories, and SQL migration files. Repositories under `semistrict` are reused. For other repositories h8s identifies a proposed fork destination. Inspection is read-only. Automatic forks, builds, and database migrations require a separate release integration.
+
+For a node rollout, the executable must already be available on the target workers. Ask for a deployment to start a rollout through the global agent. The default strategy is canary.
+
+Ask “Monitor this website” to check its HTTPS home page every five minutes. A dot in the sidebar shows the latest status. Hover for the HTTP result and check time. Checks run on Cloudflare independently of the cluster and do not invoke a model. Ask to stop monitoring or archive the app to stop checks. Archiving leaves workloads running. Sending a message via the original link restores the app.
+
+Try “Start a specialist named Capacity to check available regions.” Later tasks with the same specialist name reuse its history within that app. Ask “Subscribe to rollout.status and site.status” to receive notes in the conversation, or “Send a message to Catalog that the rollout is paused.” Messages go to agents in your own workspace. They add context without launching another model turn.
+
+Hosted chat uses GLM-4.7-Flash via Workers AI. Ask “What apps do we have?” to inspect your saved apps and the shared h8s cluster's workloads, routes, and rollout history.
 
 Local development and Rewind default to the deterministic simulator without provider keys. Use `H8S_LIVE_AI=1 pnpm dev` to test against Workers AI and the hosted Git repository. Live requests count toward the Cloudflare account's usage.
+
+## Hotbed
+
+The `h8s` project runs `.hotbed/steps/20-workspace.sh` on each base update to install pinned dependencies, generate TanStack routes and build the Rust workspace. Inside a session run `hotbed run -r h8s --kind test -- sh -ec 'pnpm typecheck; cargo test --locked --manifest-path node/Cargo.toml; cd apps/web; node --test *.test.mjs'`. Rewind HVF requires an Apple Silicon Mac.
 
 ## Operator skills
 
@@ -128,8 +140,8 @@ Set secrets in `.dev.vars` locally or via `cf` secrets in production:
 | `OPENAI_API_KEY` | Enables live multi-turn Pi Durable turns on OpenAI |
 | `GEMINI_API_KEY` | Enables live multi-turn Pi Durable turns on Google Gemini |
 | `H8S_LLM_PROVIDER` / `H8S_LLM_MODEL` | Optional provider (`workers-ai`, `auto`, `anthropic`, `openai`, `google`) and model override |
-| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | Enables raw SigV4 `aws_ec2_call` inside `RegionAgentDO` |
-| `GCP_SERVICE_ACCOUNT_JSON` | Enables raw RS256 OAuth2 `gcp_compute_call` inside `RegionAgentDO` |
+| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | Enables raw SigV4 `aws_ec2_call` inside `GlobalAgentDO` |
+| `GCP_SERVICE_ACCOUNT_JSON` | Enables raw RS256 OAuth2 `gcp_compute_call` inside `GlobalAgentDO` |
 | `BOUNCER_ORIGIN_KEY_SEED` | Required outside loopback for Bouncer login across chat, bridge and node WebSockets |
 
 When using `auto` without a model key, Pi Durable automatically runs against `@earendil-works/pi-ai`'s `fauxProvider` so local development and deterministic Rewind CI runs exercise the exact same `Harness` and `defineTool` pipeline at zero token cost.
@@ -162,7 +174,7 @@ h8s/
 │           ├── db/            # Drizzle schemas for GlobalAgentDO & RegionAgentDO
 │           ├── do/            # GlobalAgentDO & RegionAgentDO (Workers RPC)
 │           ├── lib/           # Bouncer OIDC integration
-│           └── routes/        # Threaded chat and conversation history
+│           └── routes/        # App sidebar and operator chat
 ├── node/                      # Rust Cargo workspace (`h8s-node` + `demo-app`)
 └── test/
     └── rewind/                # Deterministic 5-VM multi-region Mac HVF simulation harness

@@ -1,6 +1,5 @@
 import type { ChatFrame, ThreadUpdate } from "../agent/thread-stream";
-
-export type Thread = { id: string; title: string; updatedAt: number };
+import type { Application } from "../apps/model";
 
 async function request(path: string, init?: RequestInit) {
   const response = await fetch("/api/threads" + path, init);
@@ -10,11 +9,11 @@ async function request(path: string, init?: RequestInit) {
   return response;
 }
 
-export async function listThreads(): Promise<Thread[]> {
+export async function listApps(): Promise<Application[]> {
   return (await request("")).json();
 }
 
-export async function post(action: { type: "send"; prompt: string; id?: string } | { type: "stop"; id: string }) {
+export async function post(action: { type: "send"; prompt: string; id?: string } | { type: "stop" | "archive"; id: string }) {
   const response = await request("", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(action),
   });
@@ -37,7 +36,7 @@ export async function readThread(id: string, signal: AbortSignal, publish: (fram
     for (const line of lines) {
       const update: ThreadUpdate = JSON.parse(line);
       messages = [...messages.slice(0, update.keep), ...update.messages];
-      publish({ messages, running: update.running, error: update.error });
+      publish({ messages, running: update.running, activity: update.activity, error: update.error });
       finished = !update.running;
     }
   }

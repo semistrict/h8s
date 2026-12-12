@@ -12,7 +12,7 @@
 
 ```text
            UI: TanStack Start + React (Cloudflare Worker)
-           • Threaded chat, streaming responses, Git-backed skills
+           • Per-app chat, streaming responses, Git-backed skills
            • Calls control plane exclusively via Workers RPC
                                      │
                                Workers RPC
@@ -21,7 +21,7 @@
                │       GlobalAgent (1 DO / cluster)        │
                │  • SQLite DO (Drizzle + Drizzle Kit)      │
                │  • Global intent, regions, waves, audit   │
-               │  • Global skills (skills/global/*.md)     │
+               │  • Pi agents, event log, subscriptions    │
                └───────────┬───────────────────┬───────────┘
                Workers RPC │                   │ Workers RPC
             ┌──────────────▼───────┐   ┌───────▼──────────────┐
@@ -31,8 +31,8 @@
             │ • SQLite DO (Drizzle)│   │ • SQLite DO (Drizzle)│
             │ • Node WebSockets    │   │ • Node WebSockets    │
             │ • Regional Alarms    │   │ • Regional Alarms    │
-            │ • Cloud/Rewind API   │   │ • Cloud/Rewind API   │
-            │ • Regional skills    │   │ • Regional skills    │
+            │ • Workload commands  │   │ • Workload commands  │
+            │ • Regional routes    │   │ • Regional routes    │
             └────▲────────────▲────┘   └────▲────────────▲────┘
                  │ WSS        │ WSS         │ WSS        │ WSS
               [VM Node]    [VM Node]     [VM Node]    [VM Node]
@@ -41,9 +41,17 @@
 ### Communication & Storage Conventions
 - **Workers RPC everywhere**: All Worker ↔ DO and DO ↔ DO calls (`UI Worker → GlobalAgent`, `EdgeRouter → GlobalAgent/RegionAgent`, `GlobalAgent ↔ RegionAgent`) use typed **Workers RPC** (`DurableObject` / `WorkerEntrypoint` methods via bindings)—no internal HTTP/JSON fetch glue. HTTP is only used at external boundaries (user ingress, CLI, and outbound node WebSocket upgrade).
 - **Drizzle ORM + Drizzle Kit on SQLite DOs**: `GlobalAgent` and `RegionAgent` each own a typed Drizzle schema (`drizzle-orm/durable-sqlite`) with migrations generated via `drizzle-kit` (`driver: "durable-sqlite"`) and applied in the DO constructor inside `ctx.blockConcurrencyWhile(...)`.
-- **UI** uses TanStack Start, React, assistant-ui, Base UI and Tailwind. The Worker scopes threads to the Bouncer subject. GlobalAgentDO maps each thread to a separate Pi Durable conversation and streams visible messages over Workers RPC.
+- **UI** uses TanStack Start, React, assistant-ui, Base UI and Tailwind. The Worker scopes each app to the Bouncer subject. GlobalAgentDO stores its configuration alongside the Pi Durable conversation ID. Setup tools resolve the app from that ID. A deployment goes through the global rollout agent. The UI streams visible messages and progress labels over Workers RPC.
+- **Website monitoring** shares the global Durable Object alarm with Pi. Only opted-in sites are checked. Each alarm processes up to four due origins, saves status and icon metadata, and schedules the next check. Web page contents stay out of the model context.
+
+### Agent communication
+
+The central SQLite event log assigns a monotonic sequence to each record. Agents subscribe to `app.settings`, `site.status`, `region.status`, `rollout.status`, and `source.updated`. A direct message has a recipient and bypasses topic filters. App agents and their specialists share an operator directory. The global and regional agents use a separate system directory. Public cluster events are visible across both.
+
+One alarm drains batches into Pi conversations as passive entries. Each delivery uses the sequence as its deduplication key. The inbox cursor advances only after admission, so a retry can deliver outstanding entries without repeating a message. A message adds context and does not itself trigger an inference. Explicit specialist tasks start a bounded turn in a named, persistent child conversation with read and messaging tools.
 
 ### `GlobalAgent` Durable Object
+- Runs every Pi harness. Regional histories use separate SQLite prefixes in the same object. Specialist conversations are scoped to a parent application. All regional control-plane turns use this object even when triggered by a regional timer.
 - Single source of truth for **global intent** (desired services, rollout strategies, regional placement, global policies).
 - Maintains a monotonically increasing `intent_version` passed on every RPC to `RegionAgent`s to prevent out-of-order updates or stale rollbacks.
 - Coordinates multi-region waves and cross-cloud failover via typed Workers RPC.
@@ -52,8 +60,8 @@
 ### `RegionAgent` Durable Object
 - One instance per `(provider, region)` (e.g., `aws:us-east-1`, `gcp:europe-west1`, `rewind:us-east`), placed with Durable Object `locationHint`.
 - Owns live **outbound WebSocket** connections (with WebSocket Hibernation) from all `h8s-node` daemons in that region.
-- Keeps high-frequency churn (heartbeats, process restarts, local canary soaking, on-demand log inspection) strictly regional.
-- Autonomous: continues reconciling local workloads even if `GlobalAgent` or other regions are impaired.
+- Records node events and forwards heartbeat summaries and decisions requiring a model to the global object.
+- During a central outage, existing workloads continue to run. New agent decisions depend on the global object recovering.
 
 ### `EdgeRouter` Worker
 - Stateless Cloudflare Worker serving incoming user traffic at the edge.

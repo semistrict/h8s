@@ -1,24 +1,20 @@
+import { rolloutId as requireRolloutId } from "../agent/rollout";
 import { DurableObject } from "cloudflare:workers";
 import type {
   AuditEntry,
   NodeCommand,
   NodeEvent,
   NodeRecordView,
-  RegionalRolloutReport,
   RegionalSnapshot,
   RegionRegistration,
   RouteTarget,
-  SkillScope,
   WorkloadStatus,
 } from "@h8s/protocol";
 import { NodeCommandSchema, NodeEventSchema } from "@h8s/protocol";
-import { defineTool } from "@earendil-works/pi-durable";
 import { desc, eq } from "drizzle-orm";
 import { drizzle, type DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import migrations from "../../drizzle/region/migrations.js";
-import { awsEc2Call, gcpComputeCall, rewindClusterCall } from "../agent/cloud-tools";
-import { openPiAgentRuntime, type AgentRuntime } from "../agent/pi-harness";
 import * as schema from "../db/region/schema";
 import type { Env } from "../env";
 
@@ -26,15 +22,9 @@ function jsonResult(value: unknown) {
   return { output: [{ type: "text" as const, text: JSON.stringify(value) }] };
 }
 
-/**
- * Regional control-plane Durable Object (`RegionAgentDO`).
- * Contains ZERO hardcoded rollout, canary, or triage business logic: it exposes only thin
- * Drizzle SQLite, node-command, routing, alarm, Workers RPC, and raw signed cloud API tools
- * to a multi-turn Pi Durable `Harness` guided by layered Markdown skills.
- */
+/** Regional executor. Keeps node state and sockets close to workloads. All model turns run centrally. */
 export class RegionAgentDO extends DurableObject<Env> {
   private db: DrizzleSqliteDODatabase<typeof schema>;
-  private runtimePromise: Promise<AgentRuntime> | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -49,7 +39,7 @@ export class RegionAgentDO extends DurableObject<Env> {
     return row?.regionId ?? "unknown";
   }
 
-  private recordAudit(actor: string, skillName: string | null, action: string, detail: string) {
+  private appendAudit(actor: string, skillName: string | null, action: string, detail: string) {
     this.db
       .insert(schema.regionAudit)
       .values({
@@ -63,7 +53,7 @@ export class RegionAgentDO extends DurableObject<Env> {
       .run();
   }
 
-  private getOnlineNodes(): NodeRecordView[] {
+  getOnlineNodes(): NodeRecordView[] {
     const regionId = this.getRegionIdSync();
     return this.db
       .select()
@@ -138,339 +128,117 @@ export class RegionAgentDO extends DurableObject<Env> {
     await this.env.GLOBAL_AGENT.getByName("default").syncRegionRoutes(regionId, service, targets);
   }
 
-  private async getRuntime(): Promise<AgentRuntime> {
-    if (!this.runtimePromise) {
-      this.runtimePromise = this.createRuntime();
-    }
-    return this.runtimePromise;
+  async getRollout(args: unknown) {
+    const { rolloutId } = args as { rolloutId: string };
+    const row = this.db
+      .select()
+      .from(schema.regionRollouts)
+      .where(eq(schema.regionRollouts.id, rolloutId))
+      .get();
+    return jsonResult(row ?? null);
   }
 
-  private async createRuntime(): Promise<AgentRuntime> {
-    const regionId = this.getRegionIdSync();
-    const systemPrompt = [
-      `You are the regional control-plane agent for hallucin8s (region: ${regionId}).`,
-      "You have NO hardcoded controllers. Always load the relevant Markdown skill(s) via `list_skills` / `load_skill` before acting.",
-      "For raw cloud provisioning or debugging, use `aws_ec2_call`, `gcp_compute_call`, or `rewind_cluster_call` guided by `skills/cloud/*`.",
-      "Keep all decisions grounded in observed tool outputs and logs, and report regional rollout outcomes to GlobalAgent via `report_to_global`.",
-    ].join("\n");
+  async saveRollout(args: unknown) {
+    const a = args as Record<string, unknown>;
+    const id = requireRolloutId(a.id);
+    const now = Date.now();
+    const existing = this.db
+      .select()
+      .from(schema.regionRollouts)
+      .where(eq(schema.regionRollouts.id, id))
+      .get();
 
-    const tools = [
-      defineTool({
-        name: "list_skills",
-        description: "List all available Markdown operator skills across global, regional, and cloud layers.",
-        replay: "safe",
-        parameters: { type: "object", properties: {} },
-        execute: async () => {
-          const all = await this.env.GLOBAL_AGENT.getByName("default").listSkills();
-          return jsonResult(all.map((s) => ({ scope: s.scope, name: s.name, description: s.description })));
-        },
-      }),
-      defineTool({
-        name: "load_skill",
-        description: "Load the full Markdown instructions for a skill by scope and name.",
-        replay: "safe",
-        parameters: {
-          type: "object",
-          properties: {
-            scope: { type: "string", enum: ["global", "regional", "cloud"] },
-            name: { type: "string" },
-          },
-          required: ["scope", "name"],
-        },
-        execute: async (args) => {
-          const { scope, name } = args as { scope: SkillScope; name: string };
-          const skill = await this.env.GLOBAL_AGENT.getByName("default").getSkill(scope, name);
-          return jsonResult(skill ?? { error: `Skill ${scope}/${name} not found` });
-        },
-      }),
-      defineTool({
-        name: "list_nodes",
-        description: "List all worker and proxy nodes in this region with their live workloads.",
-        replay: "safe",
-        parameters: { type: "object", properties: {} },
-        execute: async () => jsonResult(this.getOnlineNodes()),
-      }),
-      defineTool({
-        name: "get_rollout",
-        description: "Fetch a persisted regional rollout checkpoint row by rolloutId.",
-        replay: "safe",
-        parameters: {
-          type: "object",
-          properties: { rolloutId: { type: "string" } },
-          required: ["rolloutId"],
-        },
-        execute: async (args) => {
-          const { rolloutId } = args as { rolloutId: string };
-          const row = this.db
-            .select()
-            .from(schema.regionRollouts)
-            .where(eq(schema.regionRollouts.id, rolloutId))
-            .get();
-          return jsonResult(row ?? null);
-        },
-      }),
-      defineTool({
-        name: "save_rollout",
-        description: "Insert or update a regional rollout checkpoint row in SQLite.",
-        replay: "safe",
-        parameters: { type: "object", properties: {}, additionalProperties: true },
-        execute: async (args) => {
-          const a = args as Record<string, unknown>;
-          const id = String(a.id);
-          const now = Date.now();
-          const existing = this.db
-            .select()
-            .from(schema.regionRollouts)
-            .where(eq(schema.regionRollouts.id, id))
-            .get();
+    if (!existing) {
+      this.db
+        .insert(schema.regionRollouts)
+        .values({
+          id,
+          intentVersion: Number(a.intentVersion ?? 1),
+          service: String(a.service ?? "api"),
+          baselineVersion: a.baselineVersion ? String(a.baselineVersion) : null,
+          candidateVersion: String(a.candidateVersion ?? "v1"),
+          command: String(a.command ?? "/app/demo-app"),
+          argsJson: JSON.stringify(a.args ?? []),
+          envJson: JSON.stringify(a.env ?? {}),
+          port: Number(a.port ?? 8081),
+          strategy: String(a.strategy ?? "canary"),
+          phase: String(a.phase ?? "init"),
+          status: String(a.status ?? "soaking"),
+          candidateNode: a.candidateNode ? String(a.candidateNode) : null,
+          candidatePort: a.candidatePort ? Number(a.candidatePort) : null,
+          soakSeconds: Number(a.soakSeconds ?? 20),
+          diagnosis: a.diagnosis ? String(a.diagnosis) : null,
+          prompt: a.prompt ? String(a.prompt) : null,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
+    } else {
+      this.db
+        .update(schema.regionRollouts)
+        .set({
+          phase: a.phase !== undefined ? String(a.phase) : existing.phase,
+          status: a.status !== undefined ? String(a.status) : existing.status,
+          candidateNode: a.candidateNode !== undefined ? String(a.candidateNode) : existing.candidateNode,
+          candidatePort: a.candidatePort !== undefined ? Number(a.candidatePort) : existing.candidatePort,
+          diagnosis: a.diagnosis !== undefined ? String(a.diagnosis) : existing.diagnosis,
+          updatedAt: now,
+        })
+        .where(eq(schema.regionRollouts.id, id))
+        .run();
+    }
+    return jsonResult({ ok: true, id });
+  }
 
-          if (!existing) {
-            this.db
-              .insert(schema.regionRollouts)
-              .values({
-                id,
-                intentVersion: Number(a.intentVersion ?? 1),
-                service: String(a.service ?? "api"),
-                baselineVersion: a.baselineVersion ? String(a.baselineVersion) : null,
-                candidateVersion: String(a.candidateVersion ?? "v1"),
-                command: String(a.command ?? "/app/demo-app"),
-                argsJson: JSON.stringify(a.args ?? []),
-                envJson: JSON.stringify(a.env ?? {}),
-                port: Number(a.port ?? 8081),
-                strategy: String(a.strategy ?? "canary"),
-                phase: String(a.phase ?? "init"),
-                status: String(a.status ?? "soaking"),
-                candidateNode: a.candidateNode ? String(a.candidateNode) : null,
-                candidatePort: a.candidatePort ? Number(a.candidatePort) : null,
-                soakSeconds: Number(a.soakSeconds ?? 20),
-                diagnosis: a.diagnosis ? String(a.diagnosis) : null,
-                prompt: a.prompt ? String(a.prompt) : null,
-                createdAt: now,
-                updatedAt: now,
-              })
-              .run();
-          } else {
-            this.db
-              .update(schema.regionRollouts)
-              .set({
-                phase: a.phase !== undefined ? String(a.phase) : existing.phase,
-                status: a.status !== undefined ? String(a.status) : existing.status,
-                candidateNode: a.candidateNode !== undefined ? String(a.candidateNode) : existing.candidateNode,
-                candidatePort: a.candidatePort !== undefined ? Number(a.candidatePort) : existing.candidatePort,
-                diagnosis: a.diagnosis !== undefined ? String(a.diagnosis) : existing.diagnosis,
-                updatedAt: now,
-              })
-              .where(eq(schema.regionRollouts.id, id))
-              .run();
-          }
-          return jsonResult({ ok: true, id });
-        },
-      }),
-      defineTool({
-        name: "send_node_command",
-        description: "Send a raw NodeCommand (`start_workload`, `stop_workload`, `fetch_logs`, `status`) to a node.",
-        replay: "unsafe",
-        parameters: {
-          type: "object",
-          properties: {
-            nodeId: { type: "string" },
-            command: { type: "object" },
-          },
-          required: ["nodeId", "command"],
-        },
-        execute: async (args) => {
-          const { nodeId, command } = args as { nodeId: string; command: unknown };
-          const parsed = NodeCommandSchema.parse(command);
-          this.enqueueCommand(nodeId, parsed);
-          return jsonResult({ ok: true, nodeId, requestId: parsed.requestId });
-        },
-      }),
-      defineTool({
-        name: "get_command_results",
-        description: "Read recent completed command results (including fetched workload logs) from SQLite.",
-        replay: "safe",
-        parameters: {
-          type: "object",
-          properties: { limit: { type: "number" } },
-        },
-        execute: async (args) => {
-          const limit = Number((args as { limit?: number }).limit ?? 20);
-          const rows = this.db
-            .select()
-            .from(schema.pendingCommands)
-            .orderBy(desc(schema.pendingCommands.updatedAt))
-            .limit(limit)
-            .all()
-            .map((r) => ({
-              requestId: r.requestId,
-              nodeId: r.nodeId,
-              status: r.status,
-              command: JSON.parse(r.commandJson),
-              result: r.resultJson ? JSON.parse(r.resultJson) : null,
-            }));
-          return jsonResult(rows);
-        },
-      }),
-      defineTool({
-        name: "set_routes",
-        description: "Set weighted traffic targets for a service in this region, pushing updates to proxies and GlobalAgent.",
-        replay: "safe",
-        parameters: {
-          type: "object",
-          properties: {
-            service: { type: "string" },
-            targets: { type: "array", items: { type: "object" } },
-          },
-          required: ["service", "targets"],
-        },
-        execute: async (args) => {
-          const { service, targets } = args as { service: string; targets: RouteTarget[] };
-          await this.setServiceRoutes(service, targets);
-          return jsonResult({ ok: true, service, count: targets.length });
-        },
-      }),
-      defineTool({
-        name: "schedule_wakeup",
-        description: "Schedule a future Durable Object alarm that will wake this regional agent with a prompt.",
-        replay: "safe",
-        parameters: {
-          type: "object",
-          properties: {
-            reason: { type: "string" },
-            delaySec: { type: "number" },
-            payload: { type: "object" },
-          },
-          required: ["reason", "delaySec"],
-        },
-        execute: async (args) => {
-          const { reason, delaySec, payload } = args as {
-            reason: string;
-            delaySec: number;
-            payload?: Record<string, unknown>;
-          };
-          await this.scheduleWakeup(reason, delaySec, payload ?? {});
-          return jsonResult({ ok: true, reason, delaySec });
-        },
-      }),
-      defineTool({
-        name: "report_to_global",
-        description: "Report regional rollout progress, promotion, or rollback up to GlobalAgentDO via Workers RPC.",
-        replay: "unsafe",
-        parameters: {
-          type: "object",
-          properties: {
-            intentVersion: { type: "number" },
-            rolloutId: { type: "string" },
-            service: { type: "string" },
-            candidateVersion: { type: "string" },
-            status: { type: "string", enum: ["soaking", "promoted", "rolled_back", "failed"] },
-            phase: { type: "string" },
-            diagnosis: { type: "string" },
-            evidence: { type: "array", items: { type: "string" } },
-          },
-          required: ["intentVersion", "rolloutId", "service", "candidateVersion", "status", "phase", "diagnosis"],
-        },
-        execute: async (args) => {
-          const a = args as Omit<RegionalRolloutReport, "regionId" | "reportedAt">;
-          const report: RegionalRolloutReport = {
-            ...a,
-            regionId: this.getRegionIdSync(),
-            evidence: a.evidence ?? [],
-            reportedAt: Date.now(),
-          };
-          const res = await this.env.GLOBAL_AGENT.getByName("default").reportRegionRollout(report);
-          return jsonResult(res);
-        },
-      }),
-      defineTool({
-        name: "aws_ec2_call",
-        description: "Invoke the raw AWS EC2 Query API (SigV4-signed by the DO; no abstraction layer).",
-        replay: "unsafe",
-        parameters: {
-          type: "object",
-          properties: {
-            region: { type: "string" },
-            action: { type: "string" },
-            params: { type: "object" },
-          },
-          required: ["region", "action"],
-        },
-        execute: async (args) => {
-          const input = args as { region: string; action: string; params?: Record<string, string> };
-          return jsonResult(await awsEc2Call(this.env, input));
-        },
-      }),
-      defineTool({
-        name: "gcp_compute_call",
-        description: "Invoke the raw GCP Compute Engine v1 REST API (authenticated with Service Account OAuth2 JWT).",
-        replay: "unsafe",
-        parameters: {
-          type: "object",
-          properties: {
-            method: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE"] },
-            path: { type: "string" },
-            body: { type: "object" },
-          },
-          required: ["method", "path"],
-        },
-        execute: async (args) => {
-          const input = args as {
-            method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
-            path: string;
-            body?: Record<string, unknown>;
-          };
-          return jsonResult(await gcpComputeCall(this.env, input));
-        },
-      }),
-      defineTool({
-        name: "rewind_cluster_call",
-        description: "Invoke a raw Rewind VM ClusterService RPC via the local bridge.",
-        replay: "unsafe",
-        parameters: {
-          type: "object",
-          properties: {
-            rpc: { type: "string" },
-            params: { type: "object" },
-          },
-          required: ["rpc"],
-        },
-        execute: async (args) => {
-          const input = args as { rpc: string; params?: Record<string, unknown> };
-          return jsonResult(await rewindClusterCall(this.env, input));
-        },
-      }),
-      defineTool({
-        name: "record_audit",
-        description: "Append an entry to the regional audit log.",
-        replay: "safe",
-        parameters: {
-          type: "object",
-          properties: {
-            skillName: { type: "string" },
-            action: { type: "string" },
-            detail: { type: "string" },
-          },
-          required: ["action", "detail"],
-        },
-        execute: async (args) => {
-          const { skillName, action, detail } = args as {
-            skillName?: string;
-            action: string;
-            detail: string;
-          };
-          this.recordAudit("region-agent", skillName ?? null, action, detail);
-          return jsonResult({ ok: true });
-        },
-      }),
-    ];
+  async sendNodeCommand(args: unknown) {
+    const { nodeId, command } = args as { nodeId: string; command: unknown };
+    const parsed = NodeCommandSchema.parse(command);
+    this.enqueueCommand(nodeId, parsed);
+    return jsonResult({ ok: true, nodeId, requestId: parsed.requestId });
+  }
 
-    return openPiAgentRuntime({
-      storage: this.ctx.storage,
-      env: this.env,
-      scope: "regional",
-      systemPrompt,
-      tools,
-    });
+  async getCommandResults(args: unknown) {
+    const limit = Number((args as { limit?: number }).limit ?? 20);
+    const rows = this.db
+      .select()
+      .from(schema.pendingCommands)
+      .orderBy(desc(schema.pendingCommands.updatedAt))
+      .limit(limit)
+      .all()
+      .map((r) => ({
+        requestId: r.requestId,
+        nodeId: r.nodeId,
+        status: r.status,
+        command: JSON.parse(r.commandJson),
+        result: r.resultJson ? JSON.parse(r.resultJson) : null,
+      }));
+    return jsonResult(rows);
+  }
+
+  async setRoutes(args: unknown) {
+    const { service, targets } = args as { service: string; targets: RouteTarget[] };
+    await this.setServiceRoutes(service, targets);
+    return jsonResult({ ok: true, service, count: targets.length });
+  }
+
+  async scheduleWakeup(args: unknown) {
+    const { reason, delaySec, payload } = args as {
+      reason: string;
+      delaySec: number;
+      payload?: Record<string, unknown>;
+    };
+    await this.setRegionAlarm(reason, delaySec, payload ?? {});
+    return jsonResult({ ok: true, reason, delaySec });
+  }
+
+  async recordAudit(args: unknown) {
+    const { skillName, action, detail } = args as {
+      skillName?: string;
+      action: string;
+      detail: string;
+    };
+    this.appendAudit("region-agent", skillName ?? null, action, detail);
+    return jsonResult({ ok: true });
   }
 
   async initializeRegion(reg: RegionRegistration): Promise<{ ok: true; regionId: string }> {
@@ -484,16 +252,12 @@ export class RegionAgentDO extends DurableObject<Env> {
       })
       .run();
 
-    await this.getRuntime();
-    this.recordAudit("system", null, "region.initialized", `Initialized region ${reg.regionId} (${reg.provider})`);
+    this.appendAudit("system", null, "region.initialized", `Initialized region ${reg.regionId} (${reg.provider})`);
     return { ok: true, regionId: reg.regionId };
   }
 
-  /** Workers RPC entrypoint: deliver any natural-language or JSON event straight into Pi Durable. */
-  async submitAgentMessage(message: string): Promise<{ reply: string; usedLlm: boolean }> {
-    const runtime = await this.getRuntime();
-    const reply = await runtime.submitAndWait(message);
-    return { reply, usedLlm: runtime.isRealLlm };
+  private submitAgentMessage(message: string) {
+    return this.env.GLOBAL_AGENT.getByName("default").submitRegionMessage(this.getRegionIdSync(), message);
   }
 
   /** Trigger a canary soak evaluation turn inside the regional Pi Durable agent. */
@@ -506,8 +270,9 @@ export class RegionAgentDO extends DurableObject<Env> {
     diagnosis: string;
     usedLlm: boolean;
   }> {
-    const runtime = await this.getRuntime();
-    await runtime.submitAndWait(
+    const existing = this.db.select().from(schema.regionRollouts).where(eq(schema.regionRollouts.id, requireRolloutId(rolloutId))).get();
+    if (!existing) return { phase: "unknown", status: "unknown", diagnosis: "Unknown rollout", usedLlm: false };
+    const { usedLlm } = await this.submitAgentMessage(
       JSON.stringify({
         event: "alarm:canary_soak",
         rolloutId,
@@ -526,11 +291,11 @@ export class RegionAgentDO extends DurableObject<Env> {
       phase: row?.phase ?? "unknown",
       status: row?.status ?? "unknown",
       diagnosis: row?.diagnosis ?? "",
-      usedLlm: runtime.isRealLlm,
+      usedLlm,
     };
   }
 
-  async scheduleWakeup(reason: string, delaySec: number, payload: Record<string, unknown>): Promise<void> {
+  private async setRegionAlarm(reason: string, delaySec: number, payload: Record<string, unknown>): Promise<void> {
     const fireAt = Date.now() + Math.max(1, delaySec) * 1000;
     this.db
       .insert(schema.regionAlarms)
@@ -550,9 +315,6 @@ export class RegionAgentDO extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
-    const runtime = await this.getRuntime();
-    runtime.harness.resume();
-
     const now = Date.now();
     const due = this.db
       .select()
@@ -568,7 +330,7 @@ export class RegionAgentDO extends DurableObject<Env> {
         .run();
 
       const payload = JSON.parse(alarm.payloadJson) as Record<string, unknown>;
-      await runtime.submitAndWait(JSON.stringify({ event: alarm.reason, ...payload }));
+      await this.submitAgentMessage(JSON.stringify({ event: alarm.reason, ...payload }));
     }
 
     const next = this.db
@@ -622,7 +384,7 @@ export class RegionAgentDO extends DurableObject<Env> {
       .where(eq(schema.nodes.nodeId, nodeId))
       .run();
 
-    this.recordAudit("region-agent", "crashloop-triage", "node.offline", `Node ${nodeId} offline (${reason})`);
+    this.appendAudit("region-agent", "crashloop-triage", "node.offline", `Node ${nodeId} offline (${reason})`);
     await this.notifyGlobalHeartbeat();
   }
 
@@ -680,7 +442,7 @@ export class RegionAgentDO extends DurableObject<Env> {
         })
         .run();
 
-      this.recordAudit(
+      this.appendAudit(
         "h8s-node",
         null,
         "node.registered",
@@ -722,14 +484,13 @@ export class RegionAgentDO extends DurableObject<Env> {
     }
 
     if (event.type === "workload_crashed") {
-      this.recordAudit(
+      this.appendAudit(
         "h8s-node",
         "crashloop-triage",
         "workload.crashed",
         `${event.workloadId} crashed on ${event.nodeId} (exit=${event.exitCode ?? "unknown"})`,
       );
-      const runtime = await this.getRuntime();
-      await runtime.submitAndWait(JSON.stringify({ event: "workload_crashed", ...event }));
+      await this.submitAgentMessage(JSON.stringify({ event: "workload_crashed", ...event }));
       await this.notifyGlobalHeartbeat();
       return { ok: true };
     }

@@ -84,6 +84,9 @@ importers:
       '@tailwindcss/vite':
         specifier: ^4.3.5
         version: 4.3.5(vite@8.4.2(@types/node@22.20.8)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15))
+      '@tanstack/router-generator':
+        specifier: 1.169.1
+        version: 1.169.1
       '@types/node':
         specifier: ^22.15.0
         version: 22.20.8

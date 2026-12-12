@@ -1,3 +1,4 @@
+import type { AppConfig } from "../../apps/model";
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const clusterMeta = sqliteTable("h8s_cluster_meta", {
@@ -75,9 +76,32 @@ export const auditLog = sqliteTable("h8s_audit_log", {
 });
 
 export const threads = sqliteTable("h8s_threads", {
+  parentId: text("parent_id"),
+  app: text("app", { mode: "json" }).$type<AppConfig>(),
   id: text("id").primaryKey(),
   owner: text("owner").notNull(),
   conversation: integer("conversation").notNull().unique(),
   title: text("title").notNull(),
   updatedAt: integer("updated_at").notNull(),
+});
+
+export const regionWakes = sqliteTable("h8s_region_wakes", {
+  regionId: text("region_id").primaryKey(),
+  at: integer("at").notNull(),
+});
+
+export const agentEvents = sqliteTable("h8s_agent_events", {
+  seq: integer("seq").primaryKey({ autoIncrement: true }),
+  owner: text("owner"),
+  sender: text("sender").notNull(),
+  recipient: text("recipient"),
+  topic: text("topic").notNull(),
+  body: text("body").notNull(),
+  createdAt: integer("created_at").notNull(),
+});
+
+export const agentInboxes = sqliteTable("h8s_agent_inboxes", {
+  agent: text("agent").primaryKey(),
+  topics: text("topics", { mode: "json" }).$type<string[]>().notNull(),
+  cursor: integer("cursor").notNull(),
 });
