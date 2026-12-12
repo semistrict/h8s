@@ -13,7 +13,7 @@ test("connections use unique owner-bound, single-use PKCE challenges and discove
     assert.equal(params.get("code_challenge"), createHash("sha256").update(pending.verifier).digest("base64url"));
     assert.equal(url.includes(pending.verifier), false);
     assert.equal(params.get("scope"), provider === "google" ? "https://www.googleapis.com/auth/cloudplatformprojects.readonly"
-      : provider === "cloudflare" ? "account-settings.read workers-scripts.metadata_read" : null);
+      : provider === "cloudflare" ? "account-settings.read workers-scripts.metadata_read offline_access" : null);
     const key = provider + ":pending";
     const store = new Map([[key, pending]]);
     const state = params.get("state");

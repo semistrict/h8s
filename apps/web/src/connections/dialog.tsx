@@ -24,7 +24,7 @@ type Inventory = { items: { name: string; id: string }[]; truncated: boolean } |
 
 async function read<T>(path: string, method = "GET"): Promise<T> {
   const response = await fetch("/api/connections" + path, { method });
-  if (!response.ok) throw new Error("Reload to check your connections.");
+  if (!response.ok && response.status !== 502) throw new Error("Reload to check your connections.");
   return response.json();
 }
 

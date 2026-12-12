@@ -26,7 +26,10 @@ export async function handleConnections(request: Request, env: Env, user: AuthUs
   if (request.method !== "POST") return fail(405);
   if (request.headers.get("origin") !== url.origin) return fail(403);
   if (match[2] === "start") return redirect(await connections.start(provider));
-  if (match[2] === "list") return Response.json(await connections.list(provider), { headers });
+  if (match[2] === "list") {
+    const result = await connections.list(provider);
+    return Response.json(result, { headers, status: "error" in result ? 502 : 200 });
+  }
   await connections.disconnect(provider);
   return redirect("/?connection=removed");
 }

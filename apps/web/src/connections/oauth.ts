@@ -19,7 +19,7 @@ const settings = {
     client: "b79ef5cd2e75385f657e98af17d3903b",
     authorize: "https://dash.cloudflare.com/oauth2/auth",
     token: "https://dash.cloudflare.com/oauth2/token",
-    scope: "account-settings.read workers-scripts.metadata_read",
+    scope: "account-settings.read workers-scripts.metadata_read offline_access",
   },
 };
 
