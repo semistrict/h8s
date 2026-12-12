@@ -58,3 +58,7 @@ hallucin8s/
 ```
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full design.
+
+## License
+
+BSD 3-Clause. See [LICENSE](./LICENSE).

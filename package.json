@@ -2,6 +2,7 @@
   "name": "hallucin8s",
   "private": true,
   "version": "0.1.0",
+  "license": "BSD-3-Clause",
   "description": "Multi-region, multi-cloud orchestration powered by Cloudflare Durable Objects, Rust node daemons, and pure Markdown skills.",
   "packageManager": "pnpm@10.34.0",
   "type": "module",
