@@ -18,7 +18,7 @@ test("org members can follow shared chats, while only their owner can operate th
             const { sub, role, orgId } = JSON.parse(request.headers.get("test-claims"));
             return handleThreads(request, env, authUser({
               sub, orgId, appRole: "member", role, roles: [role], permissions: ["threads:read"],
-            }));
+            }), {});
           }
         };
       `,

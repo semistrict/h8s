@@ -1,3 +1,5 @@
+import { auditRequest, readAudit, type RequestAudit } from "./server/audit";
+export { AuditDO } from "./do/audit";
 import { createOrganization } from "./server/organizations";
 import { handleConnections } from "./server/connections";
 export { ConnectionsDO } from "./do/connections";
@@ -16,15 +18,17 @@ export { GlobalAgentDO, RegionAgentDO } from "./do";
  */
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    return withBouncer(request, env, (user) => routeRequest(request, env, user));
+    return auditRequest(request, env, (record, identify) =>
+      withBouncer(request, env, user => routeRequest(request, env, user, record), identify));
   },
 };
 
-async function routeRequest(request: Request, env: Env, user: AuthUser): Promise<Response> {
+async function routeRequest(request: Request, env: Env, user: AuthUser, record: RequestAudit): Promise<Response> {
   const url = new URL(request.url);
+  if (url.pathname === "/api/audit") return readAudit(request, env, user);
   if (url.pathname === "/api/connections" || url.pathname.startsWith("/api/connections/")) return handleConnections(request, env, user);
   if (url.pathname === "/api/organizations") return createOrganization(request, env, user);
-  if (url.pathname === "/api/threads") return handleThreads(request, env, user);
+  if (url.pathname === "/api/threads") return handleThreads(request, env, user, record);
 
   // Outbound WebSocket upgrade from `h8s-node` daemons across AWS/GCP/bare-metal.
   const wsMatch = url.pathname.match(/^\/ws\/regions\/([^/]+)\/nodes\/([^/]+)$/);

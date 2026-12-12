@@ -1,3 +1,4 @@
+import type { AuditDO } from "./do/audit";
 import type { ConnectionsDO } from "./do/connections";
 import type { GlobalAgentDO } from "./do/global-agent";
 import type { RegionAgentDO } from "./do/region-agent";
@@ -9,6 +10,8 @@ declare module "*.sql" {
 
 export interface Env {
   AI?: Ai;
+  CODE_LOADER: WorkerLoader;
+  AUDIT: DurableObjectNamespace<AuditDO>;
   SKILL_GIT?: Artifacts;
   CONNECTIONS: DurableObjectNamespace<ConnectionsDO>;
   GH_APP_CLIENT_SECRET?: string;
@@ -32,6 +35,8 @@ declare global {
   namespace Cloudflare {
     interface Env {
       AI?: Ai;
+      CODE_LOADER: WorkerLoader;
+      AUDIT: DurableObjectNamespace<AuditDO>;
       SKILL_GIT?: Artifacts;
       CONNECTIONS: DurableObjectNamespace<ConnectionsDO>;
       GH_APP_CLIENT_SECRET?: string;

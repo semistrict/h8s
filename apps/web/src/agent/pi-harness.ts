@@ -1,3 +1,5 @@
+import { auditHooks } from "./audit";
+import type { AuditContext } from "../audit";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { AgentTranscriptEntry } from "@h8s/protocol";
 import { createModels, fauxProvider, type FauxResponseFactory, type Message, type ToolResultMessage } from "@earendil-works/pi-ai";
@@ -63,11 +65,14 @@ function resolveModels(env: Env, scope: "global" | "regional") {
     };
   }
 
+  if (preferred === "openai" && !env.OPENAI_API_KEY?.trim()) {
+    throw new Error("OpenAI is selected but OPENAI_API_KEY is missing");
+  }
   if ((preferred === "auto" || preferred === "openai") && env.OPENAI_API_KEY?.trim()) {
     models.setProvider(openaiProvider());
     return {
       models,
-      modelRef: { provider: "openai", modelId: env.H8S_LLM_MODEL?.trim() || "gpt-5" },
+      modelRef: { provider: "openai", modelId: env.H8S_LLM_MODEL?.trim() || "gpt-6.3-astra" },
       isRealLlm: true,
     };
   }
@@ -112,6 +117,7 @@ export async function openPiAgentRuntime(params: {
   prefix?: string;
   env: Env;
   scope: "global" | "regional";
+  actor: (conversation: number) => AuditContext;
   systemPrompt: string;
   tools: readonly ToolRegistration[];
   applicationTools?: readonly ToolRegistration[];
@@ -127,6 +133,7 @@ export async function openPiAgentRuntime(params: {
   registry.install(
     defineExtension({
       name: `h8s-${params.scope}`,
+      hooks: auditHooks(params.env, params.actor),
       sections: [
         section("h8s-system", ({ agent }) => agent.instructions ? undefined : params.systemPrompt, { tag: false }),
       ],

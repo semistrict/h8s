@@ -68,9 +68,13 @@ export function createBouncerClient(request: Request, env: Env): BouncerClient |
   });
 }
 
-export async function withBouncer(request: Request, env: Env, next: (user: AuthUser) => Promise<Response>): Promise<Response> {
+export async function withBouncer(request: Request, env: Env, next: (user: AuthUser) => Promise<Response>,
+  identify?: (user: AuthUser) => void): Promise<Response> {
   const client = createBouncerClient(request, env);
-  if (!client) return next(localUser);
+  if (!client) {
+    identify?.(localUser);
+    return next(localUser);
+  }
 
   const handled = await client.handleRequest(request);
   if (handled) return handled;
@@ -79,6 +83,7 @@ export async function withBouncer(request: Request, env: Env, next: (user: AuthU
   let response: Response;
   if (session.user && !session.user.waitlisted) {
     const user = authUser(session.user);
+    identify?.(user);
     const path = new URL(request.url).pathname;
     const readable = request.method === "GET" &&
       (path === "/api/threads" || (!path.startsWith("/api/") && !path.startsWith("/ws/")));

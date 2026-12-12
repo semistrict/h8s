@@ -1,3 +1,4 @@
+import { audited } from "../audit";
 import { rolloutId as requireRolloutId } from "../agent/rollout";
 import { DurableObject } from "cloudflare:workers";
 import type {
@@ -16,6 +17,7 @@ import type {
 } from "@h8s/protocol";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { AgentLog, messageInstructions } from "../agent/events";
+import { codeEvalTool } from "../agent/code-eval";
 import { delegateTool } from "../agent/delegate";
 import { regionalAgent } from "../agent/regional";
 import { threadStream } from "../agent/thread-stream";
@@ -128,12 +130,13 @@ export class GlobalAgentDO extends DurableObject<Env> {
       const region = this.db.select().from(schema.regions).where(eq(schema.regions.regionId, regionId)).get();
       if (!region) throw new Error("Unknown region");
       const controller = () => this.getRegionStub(regionId, region.locationHint);
-      const skills = this.appTools.filter((tool) => tool.name === "list_skills" || tool.name === "load_skill");
+      const shared = this.appTools.filter((tool) => ["list_skills", "load_skill", "code_eval"].includes(tool.name));
       // Region tool names and model histories have their own namespaces in central SQLite.
       const prefix = "pi_r_" + Array.from(new TextEncoder().encode(regionId), (b) => b.toString(16).padStart(2, "0")).join("") + "_";
       return openPiAgentRuntime({
-        ...regionalAgent(regionId, controller, this, this.env, [...skills, ...this.events.tools(regionId)]),
+        ...regionalAgent(regionId, controller, this, this.env, [...shared, ...this.events.tools(regionId)]),
         prefix, storage: this.ctx.storage, scope: "regional", env: this.env,
+        actor: () => ({ actor: "region-agent", regionId }),
         onWake: ({ at }) => {
           if (at === undefined) return;
           const wake = schema.regionWakes;
@@ -165,6 +168,7 @@ export class GlobalAgentDO extends DurableObject<Env> {
     ].join("\n");
 
     const tools = [
+      codeEvalTool(this.env.CODE_LOADER),
       defineTool({
         name: "list_skills",
         description: "List all available Markdown skills across global, regional, and cloud scopes.",
@@ -442,7 +446,7 @@ export class GlobalAgentDO extends DurableObject<Env> {
     const messaging = this.events.tools();
     const setup = applicationTools(this.db, this.events, this.env.CONNECTIONS, (at) => this.scheduleWake(at),
       (request, actor) => this.deployService(request, actor));
-    const readOnly = new Set(["list_apps", "list_regions", "list_skills", "load_skill", "get_region_snapshot"]);
+    const readOnly = new Set(["code_eval", "list_apps", "list_regions", "list_skills", "load_skill", "get_region_snapshot"]);
     const shared = [...messaging, ...tools.filter((tool) => readOnly.has(tool.name))];
     const delegate = delegateTool(this.db, () => this.getRuntime(),
       [...shared, ...setup.filter((tool) => tool.name === "get_app")]);
@@ -455,6 +459,13 @@ export class GlobalAgentDO extends DurableObject<Env> {
       storage: this.ctx.storage,
       env: this.env,
       scope: "global",
+      actor: conversation => {
+        const { owner, parentId, id } = schema.threads;
+        const row = this.db.select({ owner, parentId, id }).from(schema.threads)
+          .where(eq(schema.threads.conversation, conversation)).get();
+        return row ? { actor: row.owner, appId: row.parentId ?? row.id, agentId: row.id }
+          : { actor: "global-agent" };
+      },
       systemPrompt,
       tools: [...tools, ...messaging],
     });
@@ -477,6 +488,10 @@ export class GlobalAgentDO extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
+    return audited(this.env, { actor: "system", action: "global.alarm" }, () => this.runAlarm());
+  }
+
+  private async runAlarm(): Promise<void> {
     const runtime = await this.getRuntime();
     runtime.harness.resume();
     for (const wake of this.db.select().from(schema.regionWakes).all()) {
@@ -496,7 +511,8 @@ export class GlobalAgentDO extends DurableObject<Env> {
     });
     const due = this.monitoredApps().filter(({ at }) => at <= Date.now()).slice(0, 4);
     await Promise.all(due.map(async ({ id, site }) => {
-      const checked = await inspectSite(site.origin);
+      const checked = await audited(this.env, { actor: "system", action: "site.check", appId: id },
+        () => inspectSite(site.origin));
       const { threads } = schema;
       const row = this.db.select().from(threads).where(eq(threads.id, id)).get();
       // A user can reconnect or archive the app while the network request is in flight.

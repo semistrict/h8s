@@ -124,7 +124,11 @@ Ask “Monitor this website” to check its HTTPS home page every five minutes. 
 
 Try “Start a specialist named Capacity to check available regions.” Later tasks with the same specialist name reuse its history within that app. Ask “Subscribe to rollout.status and site.status” to receive notes in the conversation, or “Send a message to Catalog that the rollout is paused.” Messages go to agents in your own workspace. They add context without launching another model turn.
 
-Hosted chat uses GLM-4.7-Flash via Workers AI. Ask “What apps do we have?” to inspect your saved apps and the shared h8s cluster's workloads, routes, and rollout history.
+Hosted chat, specialists and regional agents use GPT-6.3 Astra through the OpenAI Responses API. Production requires the `OPENAI_API_KEY` Worker secret. Ask “What apps do we have?” to inspect your saved apps and the shared h8s cluster's workloads, routes, and rollout history.
+
+For calculations and data transformations, the agent can call `code_eval`. Each call runs a JavaScript function body in a fresh Dynamic Worker with no direct network access or credentials. The snippet can await up to eight reads through `env.github.listRepositories()`, `env.github.inspectRepository("semistrict/repo")`, `env.google.listProjects()`, `env.cloudflare.listAccounts()`, `env.h8s.getApp()`, `env.h8s.listApps()` or `env.h8s.listRegions()`. Each read runs through the calling agent's own tools. Use the dedicated tools for sync and deployment. The tool accepts up to 16,384 characters of source and returns up to 16 KiB of JSON, including console output. For example, ask “Use code_eval to compute the p95 of these latencies and show the result.”
+
+A separate SQLite-backed `AuditDO` receives request, tool, model, monitoring and regional activity over Workers RPC. App admins can read the newest 100 events at `GET /api/audit` and page backward with `?before=<seq>`. The audit trail stores identifiers, outcomes and usage, including a SHA-256 digest for code evaluations. It excludes chat bodies, source code, credentials and raw provider output. Entries currently have no automatic expiration.
 
 Local development and Rewind default to the deterministic simulator without provider keys. Use `H8S_LIVE_AI=1 pnpm dev` to test against Workers AI and the hosted Git repository. Live requests count toward the Cloudflare account's usage.
 

@@ -14,6 +14,7 @@ function visibleText(message: Message) {
 }
 
 const activityLabels: Record<string, string> = {
+  code_eval: "Running JavaScript",
   rename_app: "Renaming app", inspect_repository: "Inspecting GitHub repository", configure_app: "Saving app settings", connect_site: "Checking website", get_app: "Checking app settings",
   subscribe_events: "Updating subscriptions", read_events: "Reading events", list_agents: "Finding agents",
   send_message: "Sending a note", start_subagent: "Consulting a specialist",

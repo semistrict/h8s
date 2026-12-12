@@ -1,3 +1,4 @@
+import { audited } from "../audit";
 import { rolloutId as requireRolloutId } from "../agent/rollout";
 import { DurableObject } from "cloudflare:workers";
 import type {
@@ -315,6 +316,10 @@ export class RegionAgentDO extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
+    return audited(this.env, { actor: "system", action: "region.alarm", regionId: this.getRegionIdSync() }, () => this.runAlarm());
+  }
+
+  private async runAlarm(): Promise<void> {
     const now = Date.now();
     const due = this.db
       .select()
@@ -378,6 +383,11 @@ export class RegionAgentDO extends DurableObject<Env> {
   }
 
   async markNodeOffline(nodeId: string, reason: string): Promise<void> {
+    return audited(this.env, { actor: nodeId, action: "node.offline", regionId: this.getRegionIdSync() },
+      () => this.offline(nodeId, reason));
+  }
+
+  private async offline(nodeId: string, reason: string): Promise<void> {
     this.db
       .update(schema.nodes)
       .set({ status: "offline", lastSeenAt: Date.now() })
@@ -410,6 +420,11 @@ export class RegionAgentDO extends DurableObject<Env> {
   }
 
   async handleNodeEvent(event: NodeEvent): Promise<{ ok: true }> {
+    return audited(this.env, { actor: event.nodeId, action: "node." + event.type, regionId: this.getRegionIdSync() },
+      () => this.applyNodeEvent(event));
+  }
+
+  private async applyNodeEvent(event: NodeEvent): Promise<{ ok: true }> {
     const now = Date.now();
 
     if (event.type === "hello") {
