@@ -96,8 +96,7 @@ export function applicationTools(
       outputLimits: { maxBytes: maxApiBytes + 1024 },
       execute: async (args, api) => {
         const { owner } = current(api.conversationId);
-        const response = await connections.getByName(owner).getJSON(apiRead.parse(args));
-        return { ...result(response), details: response.status ? { status: response.status } : undefined };
+        return result(await connections.getByName(owner).getJSON(apiRead.parse(args)));
       },
     }),
     defineTool({

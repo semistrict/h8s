@@ -7,12 +7,10 @@ export type RequestAudit = Pick<AuditEvent, "action" | "appId" | "orgId" | "prov
 // Use fixed route labels. OAuth query strings, messages, URLs and request
 // bodies may all contain sensitive material.
 function describe(request: Request): RequestAudit {
-  const { pathname, searchParams } = new URL(request.url);
+  const { pathname } = new URL(request.url);
   const event: RequestAudit = { action: "page", actor: "anonymous" };
   if (pathname === "/api/threads") {
-    const id = searchParams.get("id");
-    event.action = request.method === "GET" ? (id ? "thread.read" : "thread.list") : "thread.update";
-    if (id && /^[a-f0-9-]{36}$/i.test(id)) event.appId = id;
+    event.action = "thread.update";
   } else if (pathname.startsWith("/api/connections")) {
     const match = /^\/api\/connections\/(github|google|cloudflare)\/(start|callback|disconnect|list)$/.exec(pathname);
     event.provider = match?.[1];
@@ -31,6 +29,8 @@ function describe(request: Request): RequestAudit {
 
 export async function auditRequest(request: Request, env: Env,
   run: (record: RequestAudit, identify: (user: AuthUser) => void) => Promise<Response>) {
+  // GETs still pass through the same authentication and authorization handlers.
+  if (request.method === "GET") return run({ action: "read", actor: "anonymous" }, () => {});
   const record = describe(request);
   const start = Date.now();
   let response: Response | undefined;

@@ -4,7 +4,7 @@ import { build } from "esbuild";
 import { Miniflare } from "miniflare";
 import config from "./cloudflare.config.ts";
 
-test("a real agent turn audits nested integrations through a separate SQLite object", async t => {
+test("an agent turn shows GET calls in chat while the SQLite audit skips inbound and provider GETs", async t => {
   const { worker } = await config({ mode: "production" });
   assert.equal(worker.env.H8S_LLM_MODEL.value, "gpt-6.3-astra");
   assert.equal(worker.env.H8S_LLM_PROVIDER.value, "openai");
@@ -91,18 +91,21 @@ test("a real agent turn audits nested integrations through a separate SQLite obj
   assert.doesNotMatch(stream, /privateMarker|listProjects/);
   assert.equal((await call("audit?code=private-query", { headers: { viewer: "true" } })).status, 403);
   const rows = await (await call("audit")).json();
-  assert.ok(rows.some(r => r.action === "audit.read" && r.actor === "reader" && r.outcome === "denied"));
+  assert.equal((await call("threads")).status, 200);
+  assert.deepEqual(await (await call("audit")).json(), rows);
+  assert.ok(!rows.some(r => ["audit.read", "thread.read", "thread.list", "tool.integration_get"].includes(r.action)));
   const events = rows.filter(r => r.actor === "owner" && r.appId === id);
   assert.ok(events.some(r => r.action === "thread.send" && r.orgId === "team"));
   assert.ok(events.some(r => r.action === "model.response"));
   const script = events.find(r => r.action === "tool.code_eval" && r.outcome === "started");
   assert.match(script.codeHash, /^[a-f0-9]{64}$/);
   assert.ok(events.some(r => r.action === "tool.list_cloud_targets" && r.parent === script.correlation && r.outcome === "ok"));
-  const reads = events.filter(r => r.action === "tool.integration_get" && r.parent === script.correlation);
-  assert.equal(reads.length, 4);
-  assert.ok(reads.some(r => r.provider === "github" && r.status === 403 && r.outcome === "denied"));
-  assert.ok(reads.some(r => r.provider === "cloudflare" && r.status === 200 && r.outcome === "ok"));
-  assert.ok(reads.filter(r => r.outcome === "started").every(r => /^[a-f0-9]{64}$/.test(r.pathHash)));
+  const deniedPost = await call("audit", { method: "POST", headers: { origin, viewer: "true" } });
+  assert.equal(deniedPost.status, 403);
+  const [denied] = await (await call("audit")).json();
+  assert.equal(denied.actor, "reader");
+  assert.equal(denied.outcome, "denied");
+  assert.equal(denied.status, 403);
   assert.doesNotMatch(JSON.stringify(rows), /sensitive prompt|privateMarker|private-query|listProjects|private-filter|private body|accounts|repos\/org/);
   const older = await (await call("audit?before=" + script.seq)).json();
   assert.ok(older.length && older.every(r => r.seq < script.seq));
